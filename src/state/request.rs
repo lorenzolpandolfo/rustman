@@ -135,6 +135,22 @@ impl RequestState {
         }
     }
 
+    pub fn sync_moved_collection(
+        &mut self,
+        request_ids: &[String],
+        new_collection_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_request_id
+            .as_deref()
+            .is_some_and(|rid| request_ids.iter().any(|id| id == rid))
+        {
+            self.active_collection_id = Some(new_collection_id.to_string());
+            cx.notify();
+        }
+    }
+
     pub fn to_definition(&self) -> RequestDefinition {
         RequestDefinition {
             method: self.method,

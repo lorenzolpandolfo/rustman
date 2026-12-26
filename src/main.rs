@@ -24,6 +24,8 @@ use crate::views::main_view::{MainView, register_workspace_key_bindings};
 use crate::views::text_input::register_key_bindings;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    services::desktop_entry::ensure_linux_desktop_entry();
     theme::init_system_accent();
     let http_service = HttpService::default_reqwest().expect("failed to initialize HTTP service");
     let storage_service = StorageService::default_json();
@@ -37,6 +39,7 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let options = WindowOptions {
+            app_id: Some("rustman".to_string()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_decorations: Some(WindowDecorations::Server),
             window_background: WindowBackgroundAppearance::Transparent,

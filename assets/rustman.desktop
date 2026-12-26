@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Rustman
+Comment=Fast, local HTTP and API client
+Exec=rustman
+Icon=rustman
+Terminal=false
+Categories=Development;Network;
+StartupWMClass=rustman

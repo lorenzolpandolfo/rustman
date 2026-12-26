@@ -67,6 +67,10 @@ pub enum SidebarEvent {
     DeletedCollection {
         collection_id: String,
     },
+    MovedRequestsToCollection {
+        request_ids: Vec<String>,
+        new_collection_id: String,
+    },
     OpenContextMenu {
         position: Point<Pixels>,
         target: SidebarContextTarget,
@@ -711,6 +715,23 @@ impl SidebarView {
                         this.collections_state.update(cx, |cols, cx| {
                             cols.move_node_to_root(&col_drop, &dragged.node_id, cx);
                         });
+                    } else {
+                        let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                            cols.move_node_between_collections_to_root(
+                                &dragged.collection_id,
+                                &dragged.node_id,
+                                &col_drop,
+                                cx,
+                            )
+                        });
+                        if !moved_ids.is_empty() {
+                            this.collapsed_ids.remove(&col_drop);
+                            cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                request_ids: moved_ids,
+                                new_collection_id: col_drop.clone(),
+                            });
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(
@@ -728,9 +749,7 @@ impl SidebarView {
                                 cx,
                             );
                         } else {
-                            if this.collapsed_ids.remove(&col_overview) {
-                                cx.notify();
-                            }
+                            this.toggle_collapse(col_overview.clone(), cx);
                             cx.emit(SidebarEvent::OpenCollectionOverview(col_overview.clone()));
                         }
                     }),
@@ -888,6 +907,25 @@ impl SidebarView {
                         this.collections_state.update(cx, |cols, cx| {
                             cols.move_node_into_folder(&col_drop, &dragged.node_id, &id_drop, cx);
                         });
+                    } else if dragged.collection_id != col_drop {
+                        let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                            cols.move_node_between_collections_into_folder(
+                                &dragged.collection_id,
+                                &dragged.node_id,
+                                &col_drop,
+                                &id_drop,
+                                cx,
+                            )
+                        });
+                        if !moved_ids.is_empty() {
+                            this.collapsed_ids.remove(&col_drop);
+                            this.collapsed_ids.remove(&id_drop);
+                            cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                request_ids: moved_ids,
+                                new_collection_id: col_drop.clone(),
+                            });
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(
@@ -1050,6 +1088,23 @@ impl SidebarView {
                     this.collections_state.update(cx, |cols, cx| {
                         cols.reorder_node_before(&col_drop, &dragged.node_id, &id_drop, cx);
                     });
+                } else if dragged.collection_id != col_drop {
+                    let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                        cols.move_node_between_collections_before(
+                            &dragged.collection_id,
+                            &dragged.node_id,
+                            &col_drop,
+                            &id_drop,
+                            cx,
+                        )
+                    });
+                    if !moved_ids.is_empty() {
+                        cx.emit(SidebarEvent::MovedRequestsToCollection {
+                            request_ids: moved_ids,
+                            new_collection_id: col_drop.clone(),
+                        });
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_down(

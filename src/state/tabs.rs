@@ -470,6 +470,29 @@ impl TabsState {
         }
     }
 
+    pub fn sync_moved_requests(
+        &mut self,
+        request_ids: &[String],
+        new_collection_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.kind == TabKind::Request
+                && tab
+                    .request_id
+                    .as_deref()
+                    .is_some_and(|rid| request_ids.iter().any(|id| id == rid))
+            {
+                tab.collection_id = Some(new_collection_id.to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn close_deleted_collection(
         &mut self,
         collection_id: &str,

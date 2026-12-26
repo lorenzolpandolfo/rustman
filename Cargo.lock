@@ -5314,6 +5314,7 @@ version = "1.0.0"
 dependencies = [
  "boa_engine",
  "dirs",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "reqwest",

@@ -27,16 +27,6 @@ jobs:
             asset_name: rustman-windows-x86_64
             bin_name: rustman.exe
             archive: zip
-          - os: macos-14
-            target: aarch64-apple-darwin
-            asset_name: rustman-macos-aarch64
-            bin_name: rustman
-            archive: tar.gz
-          - os: macos-14
-            target: x86_64-apple-darwin
-            asset_name: rustman-macos-x86_64
-            bin_name: rustman
-            archive: tar.gz
 
     steps:
       - name: Checkout repository
@@ -87,6 +77,10 @@ jobs:
           mkdir -p "$STAGE" dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
           cp README.md "$STAGE/"
+          cp assets/rustman.svg "$STAGE/"
+          cp assets/rustman.desktop "$STAGE/"
+          cp assets/install-linux.sh "$STAGE/"
+          chmod +x "$STAGE/install-linux.sh"
           tar -C stage -czf "dist/${{ matrix.asset_name }}-${TAG}.tar.gz" "${{ matrix.asset_name }}-${TAG}"
 
       - name: Package Windows archive

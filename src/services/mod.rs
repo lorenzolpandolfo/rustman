@@ -1,5 +1,6 @@
 pub mod code_editor;
 pub mod curl;
+pub mod desktop_entry;
 pub mod http;
 pub mod markdown;
 pub mod scripting;

@@ -301,6 +301,45 @@ impl Collection {
         self.items.push(node);
         true
     }
+
+    pub fn take_node(&mut self, node_id: &str) -> Option<CollectionNode> {
+        take_node_in(&mut self.items, node_id)
+    }
+
+    pub fn insert_node_at_root(&mut self, node: CollectionNode) {
+        self.items.push(node);
+    }
+
+    pub fn insert_node_into_folder(&mut self, folder_id: &str, node: CollectionNode) -> bool {
+        if let Some(folder) = self.find_folder_mut(folder_id) {
+            folder.items.push(node);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn insert_node_before(&mut self, target_id: &str, node: CollectionNode) -> bool {
+        let mut pending = Some(node);
+        insert_node_relative(&mut self.items, target_id, &mut pending, false)
+    }
+
+    pub fn contains_node(&self, node_id: &str) -> bool {
+        tree_contains_id(&self.items, node_id)
+    }
+}
+
+pub fn collect_request_ids(node: &CollectionNode) -> Vec<String> {
+    let mut out = Vec::new();
+    match node {
+        CollectionNode::Request(req) => out.push(req.id.clone()),
+        CollectionNode::Folder(folder) => {
+            for child in &folder.items {
+                out.extend(collect_request_ids(child));
+            }
+        }
+    }
+    out
 }
 
 fn tree_contains_id(nodes: &[CollectionNode], id: &str) -> bool {
@@ -858,5 +897,45 @@ mod tests {
             vec!["Shop", "Auth", "Tokens", "Refresh"]
         );
         assert!(col.request_breadcrumb("missing-id").is_empty());
+    }
+
+    #[test]
+    fn moves_node_between_collections() {
+        let mut src = Collection::new("Source");
+        let mut dst = Collection::new("Dest");
+        let mut f_dst = FolderItem::new("TargetFolder");
+        let f_dst_id = f_dst.id.clone();
+        let r_dst = SavedRequest::new("Existing");
+        let r_dst_id = r_dst.id.clone();
+        f_dst.items.push(CollectionNode::Request(r_dst));
+        dst.items.push(CollectionNode::Folder(f_dst));
+
+        let r1 = SavedRequest::new("MoveRoot");
+        let r1_id = r1.id.clone();
+        let r2 = SavedRequest::new("MoveFolder");
+        let r2_id = r2.id.clone();
+        let r3 = SavedRequest::new("MoveBefore");
+        let r3_id = r3.id.clone();
+        src.items.push(CollectionNode::Request(r1));
+        src.items.push(CollectionNode::Request(r2));
+        src.items.push(CollectionNode::Request(r3));
+
+        let n1 = src.take_node(&r1_id).unwrap();
+        assert_eq!(collect_request_ids(&n1), vec![r1_id.clone()]);
+        dst.insert_node_at_root(n1);
+        assert!(dst.contains_request(&r1_id));
+        assert!(!src.contains_request(&r1_id));
+
+        let n2 = src.take_node(&r2_id).unwrap();
+        assert!(dst.insert_node_into_folder(&f_dst_id, n2));
+        assert_eq!(
+            dst.request_breadcrumb(&r2_id),
+            vec!["Dest", "TargetFolder", "MoveFolder"]
+        );
+
+        let n3 = src.take_node(&r3_id).unwrap();
+        assert!(dst.insert_node_before(&r_dst_id, n3));
+        assert!(dst.contains_request(&r3_id));
+        assert!(src.items.is_empty());
     }
 }

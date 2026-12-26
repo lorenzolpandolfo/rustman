@@ -394,6 +394,107 @@ impl CollectionsState {
         }
     }
 
+    pub fn move_node_between_collections_to_root(
+        &mut self,
+        source_col_id: &str,
+        node_id: &str,
+        target_col_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if source_col_id == target_col_id {
+            return Vec::new();
+        }
+        let Some(src_idx) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return Vec::new();
+        };
+        let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return Vec::new();
+        };
+        let Some(node) = self.collections[src_idx].take_node(node_id) else {
+            return Vec::new();
+        };
+        let moved_ids = crate::models::collection::collect_request_ids(&node);
+        self.collections[dst_idx].insert_node_at_root(node);
+        let src_snap = self.collections[src_idx].clone();
+        let dst_snap = self.collections[dst_idx].clone();
+        self.persist_collection(src_snap, cx);
+        self.persist_collection(dst_snap, cx);
+        cx.notify();
+        moved_ids
+    }
+
+    pub fn move_node_between_collections_into_folder(
+        &mut self,
+        source_col_id: &str,
+        node_id: &str,
+        target_col_id: &str,
+        target_folder_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if source_col_id == target_col_id {
+            return Vec::new();
+        }
+        let Some(src_idx) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return Vec::new();
+        };
+        let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return Vec::new();
+        };
+        if !self.collections[dst_idx].contains_node(target_folder_id) {
+            return Vec::new();
+        }
+        let Some(node) = self.collections[src_idx].take_node(node_id) else {
+            return Vec::new();
+        };
+        let moved_ids = crate::models::collection::collect_request_ids(&node);
+        if !self.collections[dst_idx].insert_node_into_folder(target_folder_id, node.clone()) {
+            self.collections[src_idx].insert_node_at_root(node);
+            return Vec::new();
+        }
+        let src_snap = self.collections[src_idx].clone();
+        let dst_snap = self.collections[dst_idx].clone();
+        self.persist_collection(src_snap, cx);
+        self.persist_collection(dst_snap, cx);
+        cx.notify();
+        moved_ids
+    }
+
+    pub fn move_node_between_collections_before(
+        &mut self,
+        source_col_id: &str,
+        node_id: &str,
+        target_col_id: &str,
+        target_node_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if source_col_id == target_col_id {
+            return Vec::new();
+        }
+        let Some(src_idx) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return Vec::new();
+        };
+        let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return Vec::new();
+        };
+        if !self.collections[dst_idx].contains_node(target_node_id) {
+            return Vec::new();
+        }
+        let Some(node) = self.collections[src_idx].take_node(node_id) else {
+            return Vec::new();
+        };
+        let moved_ids = crate::models::collection::collect_request_ids(&node);
+        if !self.collections[dst_idx].insert_node_before(target_node_id, node.clone()) {
+            self.collections[src_idx].insert_node_at_root(node);
+            return Vec::new();
+        }
+        let src_snap = self.collections[src_idx].clone();
+        let dst_snap = self.collections[dst_idx].clone();
+        self.persist_collection(src_snap, cx);
+        self.persist_collection(dst_snap, cx);
+        cx.notify();
+        moved_ids
+    }
+
     pub fn export_collection_to_path(
         &self,
         collection_id: &str,
