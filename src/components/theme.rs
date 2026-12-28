@@ -305,6 +305,18 @@ pub fn active_field_bg() -> Rgba {
     rgba(accent().soft_bg)
 }
 
+pub fn secondary_highlight_bg() -> Rgba {
+    rgba(0x94a3b820)
+}
+
+pub fn bracket_match_bg() -> Rgba {
+    rgba(0xfbbf2438)
+}
+
+pub fn bracket_match_color() -> Rgba {
+    rgb(0xfbbf24)
+}
+
 pub fn modal_backdrop() -> Rgba {
     rgba(0x05070bcc)
 }

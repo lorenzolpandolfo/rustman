@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Subscription, Task, Window,
-    div, prelude::*, px, relative, rems,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Subscription, Task,
+    Window, div, prelude::*, px, relative, rems,
 };
 
 use crate::components::button::{Button, ButtonVariant};
@@ -13,29 +13,30 @@ use crate::components::tab_bar::TabBar;
 use crate::components::theme;
 use crate::models::auth::AuthConfig;
 use crate::models::http::{HttpMethod, RequestBodyKind};
+use crate::services::code_editor;
 use crate::services::curl;
 use crate::services::variables::{self, EffectiveAuth};
 use crate::state::collections::CollectionsState;
 use crate::state::request::RequestState;
+use crate::state::settings::SettingsState;
 use crate::state::variables::VariablesState;
 use crate::views::auth_editor::AuthEditorView;
-use crate::views::body_editor::BodyEditorView;
+use crate::views::body_editor::{BodyEditorEvent, BodyEditorView};
 use crate::views::key_value_editor::{KeyValueEditorView, KeyValueKind};
 use crate::views::response_panel::ResponsePanelView;
 use crate::views::script_editor::ScriptEditorView;
 use crate::views::text_input::{TextInputEvent, TextInputView};
 use crate::views::var_autocomplete::render_var_autocomplete_popup;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RequestLayoutMode {
-    #[default]
-    SideBySide,
-    Stacked,
-}
+pub use crate::models::settings::RequestLayoutMode;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RequestEditorEvent {
     OpenCollectionOverview(String),
+    OpenJsonContextMenu {
+        position: Point<Pixels>,
+        copy: code_editor::JsonCopyContext,
+    },
 }
 
 impl EventEmitter<RequestEditorEvent> for RequestEditorView {}
@@ -60,6 +61,7 @@ enum RequestTab {
 pub struct RequestEditorView {
     collections_state: Entity<CollectionsState>,
     variables_state: Entity<VariablesState>,
+    settings_state: Entity<SettingsState>,
     request_state: Entity<RequestState>,
     response_panel: Entity<ResponsePanelView>,
     url_input: Entity<TextInputView>,
@@ -88,6 +90,7 @@ impl RequestEditorView {
     pub fn new(
         collections_state: Entity<CollectionsState>,
         variables_state: Entity<VariablesState>,
+        settings_state: Entity<SettingsState>,
         request_state: Entity<RequestState>,
         response_panel: Entity<ResponsePanelView>,
         cx: &mut Context<Self>,
@@ -127,6 +130,18 @@ impl RequestEditorView {
         });
         let body_state = request_state.clone();
         let body_editor = cx.new(|cx| BodyEditorView::new(body_state, cx));
+        let body_sub = cx.subscribe(&body_editor, |_, _, event, cx| match event {
+            BodyEditorEvent::OpenJsonContextMenu { position, copy } => {
+                cx.emit(RequestEditorEvent::OpenJsonContextMenu {
+                    position: *position,
+                    copy: copy.clone(),
+                });
+            }
+        });
+        let initial_layout_mode = settings_state.read(cx).layout_mode();
+        body_editor.update(cx, |b, cx| {
+            b.set_side_by_side(initial_layout_mode == RequestLayoutMode::SideBySide, cx)
+        });
         let auth_cols = collections_state.clone();
         let auth_vars = variables_state.clone();
         let auth_req = request_state.clone();
@@ -167,6 +182,13 @@ impl RequestEditorView {
 
         let vars_observer = cx.observe(&variables_state, |this, _, cx| {
             this.sync_url_variables(cx);
+            cx.notify();
+        });
+        let settings_observer = cx.observe(&settings_state, |this, settings, cx| {
+            let mode = settings.read(cx).layout_mode();
+            this.layout_mode = mode;
+            this.body_editor
+                .update(cx, |b, cx| b.set_side_by_side(mode == RequestLayoutMode::SideBySide, cx));
             cx.notify();
         });
         let cols_observer = cx.observe(&collections_state, |this, _, cx| {
@@ -226,6 +248,7 @@ impl RequestEditorView {
         let view = Self {
             collections_state,
             variables_state,
+            settings_state,
             request_state,
             response_panel,
             url_input,
@@ -242,7 +265,7 @@ impl RequestEditorView {
             saved_feedback: false,
             saved_reset_task: None,
             editor_height: 260.0,
-            layout_mode: RequestLayoutMode::SideBySide,
+            layout_mode: initial_layout_mode,
             split_ratio: 0.5,
             is_resizing_split: false,
             split_origin_x: px(0.0),
@@ -250,9 +273,11 @@ impl RequestEditorView {
             _subscriptions: vec![
                 state_observer,
                 vars_observer,
+                settings_observer,
                 cols_observer,
                 url_observer,
                 input_sub,
+                body_sub,
             ],
         };
         view.sync_url_variables(cx);
@@ -313,10 +338,12 @@ impl RequestEditorView {
     }
 
     pub fn toggle_layout_mode(&mut self, cx: &mut Context<Self>) {
-        self.layout_mode = match self.layout_mode {
-            RequestLayoutMode::SideBySide => RequestLayoutMode::Stacked,
-            RequestLayoutMode::Stacked => RequestLayoutMode::SideBySide,
-        };
+        self.settings_state
+            .update(cx, |s, cx| s.toggle_layout_mode(cx));
+        self.layout_mode = self.settings_state.read(cx).layout_mode();
+        let is_side_by_side = self.layout_mode == RequestLayoutMode::SideBySide;
+        self.body_editor
+            .update(cx, |b, cx| b.set_side_by_side(is_side_by_side, cx));
         cx.notify();
     }
 

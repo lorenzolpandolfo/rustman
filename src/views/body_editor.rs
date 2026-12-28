@@ -3,16 +3,27 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
-    Context, Entity, PathPromptOptions, Render, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    Context, Entity, EventEmitter, PathPromptOptions, Pixels, Point, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 
 use crate::components::icons::{IconName, icon};
 use crate::components::theme;
 use crate::models::http::{FormDataField, FormDataFieldType, RawContentType, RequestBodyKind};
+use crate::services::code_editor;
 use crate::state::request::RequestState;
 use crate::views::key_value_editor::{KeyValueEditorView, KeyValueKind};
 use crate::views::text_input::{CodeMode, TextInputEvent, TextInputView};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BodyEditorEvent {
+    OpenJsonContextMenu {
+        position: Point<Pixels>,
+        copy: code_editor::JsonCopyContext,
+    },
+}
+
+impl EventEmitter<BodyEditorEvent> for BodyEditorView {}
 
 struct FormDataRowInputs {
     key_input: Entity<TextInputView>,
@@ -31,6 +42,7 @@ pub struct BodyEditorView {
     beautified_raw_task: Option<Task<()>>,
     beautified_gql_vars: bool,
     beautified_gql_vars_task: Option<Task<()>>,
+    side_by_side: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -84,11 +96,18 @@ impl BodyEditorView {
         });
 
         let raw_state = request_state.clone();
-        let raw_sub = cx.subscribe(&raw_input, move |_, _, event, cx| {
-            if let TextInputEvent::Changed(value) = event {
+        let raw_sub = cx.subscribe(&raw_input, move |_, _, event, cx| match event {
+            TextInputEvent::Changed(value) => {
                 let value = value.clone();
                 raw_state.update(cx, |state, cx| state.set_raw_content(value, cx));
             }
+            TextInputEvent::OpenJsonContextMenu { position, copy } => {
+                cx.emit(BodyEditorEvent::OpenJsonContextMenu {
+                    position: *position,
+                    copy: copy.clone(),
+                });
+            }
+            _ => {}
         });
 
         let query_state = request_state.clone();
@@ -100,11 +119,18 @@ impl BodyEditorView {
         });
 
         let vars_state = request_state.clone();
-        let vars_sub = cx.subscribe(&graphql_vars_input, move |_, _, event, cx| {
-            if let TextInputEvent::Changed(value) = event {
+        let vars_sub = cx.subscribe(&graphql_vars_input, move |_, _, event, cx| match event {
+            TextInputEvent::Changed(value) => {
                 let value = value.clone();
                 vars_state.update(cx, |state, cx| state.set_graphql_variables(value, cx));
             }
+            TextInputEvent::OpenJsonContextMenu { position, copy } => {
+                cx.emit(BodyEditorEvent::OpenJsonContextMenu {
+                    position: *position,
+                    copy: copy.clone(),
+                });
+            }
+            _ => {}
         });
 
         let mut view = Self {
@@ -118,10 +144,23 @@ impl BodyEditorView {
             beautified_raw_task: None,
             beautified_gql_vars: false,
             beautified_gql_vars_task: None,
+            side_by_side: true,
             _subscriptions: vec![observer, raw_sub, query_sub, vars_sub],
         };
         view.sync_inputs(cx);
         view
+    }
+
+    pub fn set_side_by_side(&mut self, side_by_side: bool, cx: &mut Context<Self>) {
+        if self.side_by_side != side_by_side {
+            self.side_by_side = side_by_side;
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_side_by_side(&self) -> bool {
+        self.side_by_side
     }
 
     fn beautify_raw(&mut self, cx: &mut Context<Self>) {
@@ -344,21 +383,28 @@ impl BodyEditorView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut bar = div()
+            .id("body-kind-selector-scroll")
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .px(px(10.0))
             .py(px(6.0))
             .border_b_1()
             .border_color(theme::border_default());
+        if self.side_by_side {
+            bar = bar.w_full().min_w_0().overflow_x_scroll();
+        } else {
+            bar = bar.flex_wrap();
+        }
 
         for kind in RequestBodyKind::all().iter().copied() {
             let is_active = kind == active_kind;
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("body-kind-{}", kind.as_str())))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(4.0))

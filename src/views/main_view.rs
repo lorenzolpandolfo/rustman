@@ -15,6 +15,7 @@ use crate::state::collections::CollectionsState;
 use crate::state::history::HistoryState;
 use crate::state::request::{RequestState, RequestStateEvent};
 use crate::state::runner::{RunnerEvent, RunnerState};
+use crate::state::settings::SettingsState;
 use crate::state::tabs::{TabKind, TabsState};
 use crate::state::updater::{UpdateStatus, UpdaterState};
 use crate::state::variables::VariablesState;
@@ -26,7 +27,9 @@ use crate::views::curl_import_modal::{
 use crate::views::history_detail::{HistoryDetailEvent, HistoryDetailView};
 use crate::views::request_editor::{RequestEditorEvent, RequestEditorView, RequestLayoutMode};
 use crate::views::request_tabs::{RequestTabsEvent, RequestTabsView};
-use crate::views::response_panel::{ResponsePanelEvent, ResponsePanelView};
+use crate::views::response_panel::{
+    ResponseContextMenuRequest, ResponsePanelEvent, ResponsePanelView,
+};
 use crate::views::runner_view::{RunnerView, RunnerViewEvent};
 use crate::views::sidebar::{SidebarContextTarget, SidebarEvent, SidebarView};
 use crate::views::variables_modal::{
@@ -196,7 +199,7 @@ pub struct MainView {
     runner_view: Option<Entity<RunnerView>>,
     context_menu: Option<(Point<Pixels>, SidebarContextTarget)>,
     tab_context_menu: Option<(Point<Pixels>, Option<String>)>,
-    response_value_context_menu: Option<(Point<Pixels>, String)>,
+    response_value_context_menu: Option<ResponseContextMenuRequest>,
     curl_modal: Option<Entity<CurlImportModalView>>,
     variables_modal: Option<Entity<VariablesModalView>>,
     pending_delete_var: Option<(String, String, String)>,
@@ -233,6 +236,7 @@ impl MainView {
         collections_state: Entity<CollectionsState>,
         history_state: Entity<HistoryState>,
         variables_state: Entity<VariablesState>,
+        settings_state: Entity<SettingsState>,
         tabs_state: Entity<TabsState>,
         request_state: Entity<RequestState>,
         updater_state: Entity<UpdaterState>,
@@ -252,10 +256,18 @@ impl MainView {
 
         let editor_cols = collections_state.clone();
         let editor_vars = variables_state.clone();
+        let editor_settings = settings_state.clone();
         let editor_req = request_state.clone();
         let editor_resp = response_panel.clone();
         let request_editor = cx.new(|cx| {
-            RequestEditorView::new(editor_cols, editor_vars, editor_req, editor_resp, cx)
+            RequestEditorView::new(
+                editor_cols,
+                editor_vars,
+                editor_settings,
+                editor_req,
+                editor_resp,
+                cx,
+            )
         });
         let editor_obs = cx.observe(&request_editor, |_, _, cx| cx.notify());
         let editor_sub = cx.subscribe(&request_editor, |this, _, event, cx| match event {
@@ -277,6 +289,18 @@ impl MainView {
                     tabs.open_collection_tab(cid, name, &req, cx);
                 });
                 this.open_collection_overview(col_id.clone(), cx);
+            }
+            RequestEditorEvent::OpenJsonContextMenu { position, copy } => {
+                this.context_menu = None;
+                this.tab_context_menu = None;
+                this.response_value_context_menu = Some(ResponseContextMenuRequest {
+                    position: *position,
+                    copy_value: copy.copy_value.clone(),
+                    copy_object: copy.copy_object.clone(),
+                    copy_key: copy.copy_key.clone(),
+                    copy_selection: copy.copy_selection.clone(),
+                });
+                cx.notify();
             }
         });
 
@@ -593,10 +617,10 @@ impl MainView {
         });
 
         let resp_sub = cx.subscribe(&response_panel, |this, _, event, cx| match event {
-            ResponsePanelEvent::OpenValueContextMenu { position, value } => {
+            ResponsePanelEvent::OpenValueContextMenu(req) => {
                 this.context_menu = None;
                 this.tab_context_menu = None;
-                this.response_value_context_menu = Some((*position, value.clone()));
+                this.response_value_context_menu = Some(req.clone());
                 cx.notify();
             }
         });
@@ -1509,18 +1533,28 @@ impl MainView {
 
     fn render_response_value_context_menu(
         &self,
-        position: Point<Pixels>,
-        value: String,
+        req: ResponseContextMenuRequest,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let clamped = clamp_menu_position(position, 170.0, 44.0, viewport);
-        let card = div()
+        let count = [
+            req.copy_selection.is_some(),
+            req.copy_value.is_some(),
+            req.copy_object.is_some(),
+            req.copy_key.is_some(),
+        ]
+        .into_iter()
+        .filter(|b| *b)
+        .count()
+        .max(1);
+        let menu_height = 12.0 + (count as f32 * 30.0);
+        let clamped = clamp_menu_position(req.position, 180.0, menu_height, viewport);
+        let mut card = div()
             .id("response-value-context-menu")
             .absolute()
             .left(clamped.x)
             .top(clamped.y)
-            .min_w(px(160.0))
+            .min_w(px(170.0))
             .flex()
             .flex_col()
             .p(px(4.0))
@@ -1529,18 +1563,68 @@ impl MainView {
             .border_1()
             .border_color(theme::border_default())
             .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.menu_item(
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(selection) = req.copy_selection {
+            card = card.child(self.menu_item(
+                "ctx-resp-copy-selection",
+                "Copy selection",
+                Some("Ctrl+C"),
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selection.clone()));
+                    this.response_panel
+                        .update(cx, |p, cx| p.notify_copied("Copied selection", cx));
+                    this.response_value_context_menu = None;
+                },
+                cx,
+            ));
+        }
+        if let Some(value) = req.copy_value {
+            card = card.child(self.menu_item(
                 "ctx-resp-copy-value",
                 "Copy value",
                 None,
                 false,
                 move |this, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                    this.response_panel
+                        .update(cx, |p, cx| p.notify_copied("Copied value", cx));
                     this.response_value_context_menu = None;
                 },
                 cx,
             ));
+        }
+        if let Some(obj) = req.copy_object {
+            card = card.child(self.menu_item(
+                "ctx-resp-copy-object",
+                "Copy object",
+                None,
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(obj.clone()));
+                    this.response_panel
+                        .update(cx, |p, cx| p.notify_copied("Copied object", cx));
+                    this.response_value_context_menu = None;
+                },
+                cx,
+            ));
+        }
+        if let Some(key) = req.copy_key {
+            card = card.child(self.menu_item(
+                "ctx-resp-copy-key",
+                "Copy field name",
+                None,
+                false,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(key.clone()));
+                    this.response_panel
+                        .update(cx, |p, cx| p.notify_copied("Copied field name", cx));
+                    this.response_value_context_menu = None;
+                },
+                cx,
+            ));
+        }
 
         div()
             .id("response-value-context-menu-backdrop")
@@ -3448,8 +3532,8 @@ impl Render for MainView {
             root = root.child(self.render_tab_context_menu(pos, tab_id, viewport, cx));
         }
 
-        if let Some((pos, value)) = self.response_value_context_menu.clone() {
-            root = root.child(self.render_response_value_context_menu(pos, value, viewport, cx));
+        if let Some(req) = self.response_value_context_menu.clone() {
+            root = root.child(self.render_response_value_context_menu(req, viewport, cx));
         }
 
         if let Some(modal) = &self.variables_modal {
@@ -3524,6 +3608,7 @@ mod tests {
     struct FakeStorage {
         data: Arc<Mutex<HashMap<String, Collection>>>,
         globals: Arc<Mutex<Vec<Variable>>>,
+        settings: Arc<Mutex<crate::models::settings::AppSettings>>,
         history_index: Arc<Mutex<Vec<crate::models::history::HistorySummary>>>,
         history_entries: Arc<Mutex<HashMap<String, HistoryEntry>>>,
     }
@@ -3552,6 +3637,18 @@ mod tests {
 
         fn save_globals(&self, vars: &[Variable]) -> Result<(), StorageError> {
             *self.globals.lock().unwrap() = vars.to_vec();
+            Ok(())
+        }
+
+        fn load_settings(&self) -> Result<crate::models::settings::AppSettings, StorageError> {
+            Ok(self.settings.lock().unwrap().clone())
+        }
+
+        fn save_settings(
+            &self,
+            settings: &crate::models::settings::AppSettings,
+        ) -> Result<(), StorageError> {
+            *self.settings.lock().unwrap() = settings.clone();
             Ok(())
         }
 
@@ -3630,10 +3727,14 @@ mod tests {
                     let cols = cx.new(|_| CollectionsState::new());
                     let hist = cx.new(|_| HistoryState::new());
                     let vars = cx.new(|_| VariablesState::new());
+                    let settings = cx.new(|_| SettingsState::new());
+                    settings.update(cx, |s, cx| s.load(cx));
                     let tabs = cx.new(|_| TabsState::new());
                     let state = cx.new(|_| RequestState::new());
                     let updater = cx.new(|_| UpdaterState::new());
-                    cx.new(|cx| MainView::new(cols, hist, vars, tabs, state, updater, cx))
+                    cx.new(|cx| {
+                        MainView::new(cols, hist, vars, settings, tabs, state, updater, cx)
+                    })
                 })
             })
             .await
@@ -4381,10 +4482,15 @@ mod tests {
 
         assert!(!main_view.read_with(&vcx, |v, _| v.has_response_value_context_menu()));
         resp_panel.update(&mut vcx, |_, cx| {
-            cx.emit(ResponsePanelEvent::OpenValueContextMenu {
-                position: gpui::point(px(120.0), px(200.0)),
-                value: "secret-token".to_string(),
-            });
+            cx.emit(ResponsePanelEvent::OpenValueContextMenu(
+                ResponseContextMenuRequest {
+                    position: gpui::point(px(120.0), px(200.0)),
+                    copy_value: Some("secret-token".to_string()),
+                    copy_object: None,
+                    copy_key: None,
+                    copy_selection: None,
+                },
+            ));
         });
         assert!(main_view.read_with(&vcx, |v, _| v.has_response_value_context_menu()));
 
@@ -5640,5 +5746,274 @@ mod tests {
         assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_a).unwrap().items.len()), 0);
         assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_b).unwrap().items.len()), 3);
         assert_eq!(cols.read_with(&vcx, |c, _| c.root_requests().len()), 1);
+    }
+
+    #[gpui::test]
+    async fn response_copy_button_and_field_click_and_context_menu_copy_values_and_objects(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, panel) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.response_panel().clone(),
+            )
+        });
+        let raw_json = r#"{"name":"Alice","user":{"id":1},"tags":["a","b"]}"#.to_string();
+        tabs.update(&mut vcx, |t, cx| t.open_new_tab(&req, cx));
+        req.update(&mut vcx, |r, cx| {
+            r.set_response_for_test(
+                crate::models::http::HttpResponseData {
+                    status: 200,
+                    status_text: "OK".to_string(),
+                    headers: vec![],
+                    body_bytes: raw_json.as_bytes().to_vec(),
+                    size_bytes: raw_json.len(),
+                    body_text: raw_json,
+                    duration_ms: 12,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        panel.update(&mut vcx, |p, cx| {
+            assert!(!p.is_copied_body());
+            p.trigger_copy_body_for_test(cx);
+            assert!(p.is_copied_body());
+        });
+
+        let formatted = panel.read_with(&vcx, |p, _| p.formatted_body_for_test().to_string());
+        let name_key_off = formatted.find("\"name\"").unwrap() + 1;
+        let alice_val_off = formatted.find("\"Alice\"").unwrap() + 1;
+        let user_key_off = formatted.find("\"user\"").unwrap() + 1;
+
+        panel.update(&mut vcx, |p, cx| {
+            assert!(p.click_copy_at_offset(name_key_off, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("Alice")
+            );
+            assert_eq!(p.copied_toast(), Some("Copied \"name\""));
+
+            assert!(p.click_copy_at_offset(user_key_off, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("{\n  \"id\": 1\n}")
+            );
+
+            assert!(p.click_copy_at_offset(alice_val_off, cx));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("Alice")
+            );
+        });
+
+        let name_menu = panel
+            .read_with(&vcx, |p, _| {
+                p.context_menu_for_offset(name_key_off, gpui::point(px(10.0), px(10.0)))
+            })
+            .unwrap();
+        assert_eq!(name_menu.copy_value.as_deref(), Some("Alice"));
+        assert_eq!(name_menu.copy_key.as_deref(), Some("name"));
+        assert!(name_menu.copy_object.is_some());
+
+        let user_menu = panel
+            .read_with(&vcx, |p, _| {
+                p.context_menu_for_offset(user_key_off, gpui::point(px(10.0), px(10.0)))
+            })
+            .unwrap();
+        assert_eq!(user_menu.copy_object.as_deref(), Some("{\n  \"id\": 1\n}"));
+        assert_eq!(user_menu.copy_key.as_deref(), Some("user"));
+
+        let initial_lines = panel.read_with(&vcx, |p, _| p.visible_line_count());
+        panel.update(&mut vcx, |p, cx| {
+            p.toggle_fold_line_for_test(0, cx);
+            assert_eq!(p.folded_line_count(), 1);
+            assert_eq!(p.visible_line_count(), 1);
+            p.toggle_fold_line_for_test(0, cx);
+            assert_eq!(p.visible_line_count(), initial_lines);
+        });
+
+        panel.update_in(&mut vcx, |p, window, cx| {
+            p.select_all_and_copy_for_test(window, cx);
+            assert_eq!(p.selected_text().as_deref(), Some(formatted.as_str()));
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some(formatted.as_str())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn copied_toast_visible_in_both_modes_and_body_context_menu_works(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, editor, panel) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+                v.response_panel().clone(),
+            )
+        });
+        let raw_json = "{\n  \"name\": \"Alice\",\n  \"meta\": {\n    \"ok\": true\n  }\n}".to_string();
+        tabs.update(&mut vcx, |t, cx| t.open_new_tab(&req, cx));
+        req.update(&mut vcx, |r, cx| {
+            r.set_body_kind(crate::models::http::RequestBodyKind::Raw, cx);
+            r.set_raw_content(raw_json.clone(), cx);
+            r.set_response_for_test(
+                crate::models::http::HttpResponseData {
+                    status: 200,
+                    status_text: "OK".to_string(),
+                    headers: vec![],
+                    body_bytes: raw_json.as_bytes().to_vec(),
+                    size_bytes: raw_json.len(),
+                    body_text: raw_json.clone(),
+                    duration_ms: 8,
+                },
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+
+        let body_editor = editor.read_with(&vcx, |ed, _| ed.body_editor().clone());
+        let raw_input = body_editor.read_with(&vcx, |be, _| be.raw_input().clone());
+        assert!(body_editor.read_with(&vcx, |be, _| be.is_side_by_side()));
+
+        let name_off = raw_json.find("\"name\"").unwrap() + 1;
+        let meta_off = raw_json.find("\"meta\"").unwrap() + 1;
+
+        panel.update(&mut vcx, |p, cx| {
+            assert!(p.click_copy_at_offset(name_off, cx));
+            assert!(p.copied_toast().is_some());
+        });
+
+        editor.update(&mut vcx, |ed, cx| ed.toggle_layout_mode(cx));
+        assert!(!body_editor.read_with(&vcx, |be, _| be.is_side_by_side()));
+        assert!(panel.read_with(&vcx, |p, _| p.copied_toast().is_some()));
+
+        let body_name_menu = raw_input
+            .read_with(&vcx, |input, _| input.json_context_menu_for_offset(name_off))
+            .unwrap();
+        assert_eq!(body_name_menu.copy_value.as_deref(), Some("Alice"));
+        assert_eq!(body_name_menu.copy_key.as_deref(), Some("name"));
+        assert!(body_name_menu.copy_object.is_some());
+
+        let body_meta_menu = raw_input
+            .read_with(&vcx, |input, _| input.json_context_menu_for_offset(meta_off))
+            .unwrap();
+        assert_eq!(body_meta_menu.copy_object.as_deref(), Some("{\n  \"ok\": true\n}"));
+        assert_eq!(body_meta_menu.copy_key.as_deref(), Some("meta"));
+
+        assert!(!main_view.read_with(&vcx, |v, _| v.has_response_value_context_menu()));
+        body_editor.update(&mut vcx, |_, cx| {
+            cx.emit(crate::views::body_editor::BodyEditorEvent::OpenJsonContextMenu {
+                position: gpui::point(px(40.0), px(80.0)),
+                copy: body_name_menu,
+            });
+        });
+        vcx.run_until_parked();
+        assert!(main_view.read_with(&vcx, |v, _| v.has_response_value_context_menu()));
+    }
+
+    #[gpui::test]
+    async fn layout_mode_persists_across_reopen(cx: &mut TestAppContext) {
+        let (window, storage) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let editor = main_view.read_with(&vcx, |v, _| v.request_editor().clone());
+
+        assert_eq!(
+            editor.read_with(&vcx, |ed, _| ed.layout_mode()),
+            RequestLayoutMode::SideBySide
+        );
+
+        editor.update(&mut vcx, |ed, cx| ed.toggle_layout_mode(cx));
+        vcx.run_until_parked();
+
+        assert_eq!(
+            editor.read_with(&vcx, |ed, _| ed.layout_mode()),
+            RequestLayoutMode::Stacked
+        );
+        assert_eq!(
+            storage.load_settings().unwrap().layout_mode,
+            RequestLayoutMode::Stacked
+        );
+
+        let window2 = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    let cols = cx.new(|_| CollectionsState::new());
+                    let hist = cx.new(|_| HistoryState::new());
+                    let vars = cx.new(|_| VariablesState::new());
+                    let settings = cx.new(|_| SettingsState::new());
+                    settings.update(cx, |s, cx| s.load(cx));
+                    let tabs = cx.new(|_| TabsState::new());
+                    let state = cx.new(|_| RequestState::new());
+                    let updater = cx.new(|_| UpdaterState::new());
+                    cx.new(|cx| {
+                        MainView::new(cols, hist, vars, settings, tabs, state, updater, cx)
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx2 = VisualTestContext::from_window(window2.into(), cx);
+        vcx2.run_until_parked();
+        let main_view2 = window2.root(&mut vcx2).unwrap();
+        let editor2 = main_view2.read_with(&vcx2, |v, _| v.request_editor().clone());
+        let body_editor2 = editor2.read_with(&vcx2, |ed, _| ed.body_editor().clone());
+
+        assert_eq!(
+            editor2.read_with(&vcx2, |ed, _| ed.layout_mode()),
+            RequestLayoutMode::Stacked
+        );
+        assert!(!body_editor2.read_with(&vcx2, |be, _| be.is_side_by_side()));
+    }
+
+    #[gpui::test]
+    async fn collection_overview_add_variable_focuses_new_input(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let cols = main_view.read_with(&vcx, |v, _| v.collections_state().clone());
+
+        let col_id = cols.update(&mut vcx, |c, cx| c.create_collection("Focus Test".to_string(), cx));
+        vcx.run_until_parked();
+
+        main_view.update_in(&mut vcx, |v, _window, cx| {
+            v.open_collection_overview(col_id.clone(), cx);
+        });
+        vcx.run_until_parked();
+
+        let overview = main_view
+            .read_with(&vcx, |v, _| v.active_overview().cloned())
+            .unwrap();
+        overview.update(&mut vcx, |ov, cx| {
+            ov.show_variables_section_for_test(cx);
+            ov.add_variable_for_test(cx);
+        });
+        vcx.run_until_parked();
+
+        let new_var_id = cols
+            .read_with(&vcx, |c, _| c.collection_variables(&col_id))
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        let is_focused = vcx.update(|window, cx| {
+            overview
+                .read(cx)
+                .var_row_key_focus_handle(&new_var_id, cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        });
+        assert!(is_focused);
     }
 }

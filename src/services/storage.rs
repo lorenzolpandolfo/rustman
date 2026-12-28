@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::models::collection::{Collection, SavedRequest};
 use crate::models::history::{HistoryEntry, HistorySummary};
+use crate::models::settings::AppSettings;
 use crate::models::variable::Variable;
 
 pub fn write_pretty_json<T: Serialize>(path: &Path, value: &T) -> Result<(), StorageError> {
@@ -42,6 +43,12 @@ pub trait StorageBackend: Send + Sync {
         Ok(Vec::new())
     }
     fn save_root_requests(&self, _requests: &[SavedRequest]) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        Ok(AppSettings::default())
+    }
+    fn save_settings(&self, _settings: &AppSettings) -> Result<(), StorageError> {
         Ok(())
     }
     fn load_globals(&self) -> Result<Vec<Variable>, StorageError>;
@@ -86,6 +93,10 @@ impl JsonFileStorage {
 
     fn root_requests_path(&self) -> PathBuf {
         self.base_dir.join("root_requests.json")
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.base_dir.join("settings.json")
     }
 
     fn history_dir(&self) -> PathBuf {
@@ -211,6 +222,35 @@ impl StorageBackend for JsonFileStorage {
             return Err(StorageError(format!(
                 "Failed to persist root requests: {err}"
             )));
+        }
+        Ok(())
+    }
+
+    fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        let path = self.settings_path();
+        if !path.exists() {
+            return Ok(AppSettings::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|err| StorageError(format!("Failed to read settings.json: {err}")))?;
+        serde_json::from_str(&raw)
+            .map_err(|err| StorageError(format!("Failed to parse settings.json: {err}")))
+    }
+
+    fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        std::fs::create_dir_all(&self.base_dir)
+            .map_err(|err| StorageError(format!("Failed to create data dir: {err}")))?;
+        let target = self.settings_path();
+        let temp = self
+            .base_dir
+            .join(format!("settings.{}.json.tmp", uuid::Uuid::new_v4()));
+        let raw = serde_json::to_string_pretty(settings)
+            .map_err(|err| StorageError(format!("Failed to serialize settings: {err}")))?;
+        std::fs::write(&temp, raw)
+            .map_err(|err| StorageError(format!("Failed to write temp settings: {err}")))?;
+        if let Err(err) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(StorageError(format!("Failed to persist settings: {err}")));
         }
         Ok(())
     }
@@ -360,6 +400,14 @@ impl StorageService {
 
     pub fn save_root_requests(&self, requests: &[SavedRequest]) -> Result<(), StorageError> {
         self.backend.save_root_requests(requests)
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StorageError> {
+        self.backend.load_settings()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        self.backend.save_settings(settings)
     }
 
     pub fn load_globals(&self) -> Result<Vec<Variable>, StorageError> {
@@ -514,5 +562,29 @@ mod tests {
         let loaded = storage.load_collections().unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, base.id);
+    }
+
+    #[test]
+    fn json_file_storage_persists_settings() {
+        use crate::models::settings::RequestLayoutMode;
+
+        let dir = TempDir::new().unwrap();
+        let storage = JsonFileStorage::new(dir.path().to_path_buf());
+        assert_eq!(
+            storage.load_settings().unwrap().layout_mode,
+            RequestLayoutMode::SideBySide
+        );
+
+        let stacked = AppSettings {
+            layout_mode: RequestLayoutMode::Stacked,
+        };
+        storage.save_settings(&stacked).unwrap();
+        assert_eq!(storage.load_settings().unwrap(), stacked);
+
+        let side_by_side = AppSettings {
+            layout_mode: RequestLayoutMode::SideBySide,
+        };
+        storage.save_settings(&side_by_side).unwrap();
+        assert_eq!(storage.load_settings().unwrap(), side_by_side);
     }
 }

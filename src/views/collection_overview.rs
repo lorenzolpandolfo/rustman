@@ -593,6 +593,40 @@ impl CollectionOverviewView {
         &self.collection_id
     }
 
+    fn add_variable(&mut self, cx: &mut Context<Self>) {
+        let col_id = self.collection_id.clone();
+        let new_id = self
+            .collections_state
+            .update(cx, |cols, cx| cols.add_collection_variable(&col_id, cx));
+        if let Some(var_id) = new_id {
+            self.sync_var_rows(cx);
+            self.pending_focus = self
+                .var_rows
+                .get(&var_id)
+                .map(|r| r.key_input.read(cx).focus_handle(cx));
+        }
+        cx.emit(CollectionOverviewEvent::Modified(col_id));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn show_variables_section_for_test(&mut self, cx: &mut Context<Self>) {
+        self.section = OverviewSection::Variables;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn add_variable_for_test(&mut self, cx: &mut Context<Self>) {
+        self.add_variable(cx);
+    }
+
+    #[cfg(test)]
+    pub fn var_row_key_focus_handle(&self, id: &str, cx: &gpui::App) -> Option<FocusHandle> {
+        self.var_rows
+            .get(id)
+            .map(|r| r.key_input.read(cx).focus_handle(cx))
+    }
+
     fn mode_pill(
         &self,
         id: &'static str,
@@ -665,11 +699,7 @@ impl CollectionOverviewView {
                     .text_color(theme::text_primary())
                     .hover(|s| s.border_color(theme::accent_primary()))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let col_id = this.collection_id.clone();
-                        this.collections_state.update(cx, |cols, cx| {
-                            cols.add_collection_variable(&col_id, cx);
-                        });
-                        cx.emit(CollectionOverviewEvent::Modified(col_id));
+                        this.add_variable(cx);
                     }))
                     .child(icon(IconName::Plus, 12.0, theme::text_primary()))
                     .child("Add"),

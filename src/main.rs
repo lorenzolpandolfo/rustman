@@ -19,6 +19,7 @@ use crate::services::updater::UpdaterService;
 use crate::state::collections::CollectionsState;
 use crate::state::history::HistoryState;
 use crate::state::request::RequestState;
+use crate::state::settings::SettingsState;
 use crate::state::tabs::TabsState;
 use crate::state::updater::UpdaterState;
 use crate::state::variables::VariablesState;
@@ -67,6 +68,8 @@ fn main() {
             history_state.update(cx, |hist, cx| hist.load(cx));
             let variables_state = cx.new(|_| VariablesState::new());
             variables_state.update(cx, |vars, cx| vars.load(cx));
+            let settings_state = cx.new(|_| SettingsState::new());
+            settings_state.update(cx, |s, cx| s.load(cx));
             let updater_state = cx.new(|_| UpdaterState::new());
             updater_state.update(cx, |upd, cx| upd.check_for_updates(cx));
             let tabs_state = cx.new(|_| TabsState::new());
@@ -76,6 +79,7 @@ fn main() {
                     collections_state,
                     history_state,
                     variables_state,
+                    settings_state,
                     tabs_state,
                     request_state,
                     updater_state,

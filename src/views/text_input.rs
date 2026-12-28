@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui::{
@@ -138,7 +139,7 @@ pub fn register_key_bindings(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TextInputEvent {
     Changed(String),
     Submitted(String),
@@ -146,6 +147,10 @@ pub enum TextInputEvent {
     NavigatePrev,
     TabNext,
     TabPrev,
+    OpenJsonContextMenu {
+        position: Point<Pixels>,
+        copy: code_editor::JsonCopyContext,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -205,8 +210,11 @@ pub struct TextInputView {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_lines: Vec<(usize, ShapedLine)>,
+    last_visible_meta: Vec<(usize, usize, usize, Pixels, bool)>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
+    folded_lines: HashSet<usize>,
+    hovered_bracket: Option<code_editor::JsonBracketPair>,
     is_selecting: bool,
     selection_mode: SelectionMode,
     word_selection_anchor: Range<usize>,
@@ -276,8 +284,11 @@ impl TextInputView {
             selection_reversed: false,
             marked_range: None,
             last_lines: Vec::new(),
+            last_visible_meta: Vec::new(),
             last_bounds: None,
             last_line_height: px(line_height_for_font(DEFAULT_FONT_SIZE_PX)),
+            folded_lines: HashSet::new(),
+            hovered_bracket: None,
             is_selecting: false,
             selection_mode: SelectionMode::Char,
             word_selection_anchor: 0..0,
@@ -471,6 +482,150 @@ impl TextInputView {
             .map(|(items, _)| items.into_iter().map(|c| c.label).collect())
     }
 
+    #[cfg(test)]
+    pub fn toggle_fold_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+        self.toggle_json_fold_line(line_idx, cx);
+    }
+
+    #[cfg(test)]
+    pub fn folded_lines_count(&self) -> usize {
+        self.folded_lines.len()
+    }
+
+    #[cfg(test)]
+    pub fn visible_line_count(&self) -> usize {
+        if self.multiline && self.code_mode == CodeMode::Json {
+            let structure = code_editor::analyze_json_structure(&self.content);
+            code_editor::compute_visible_lines(&self.content, &structure.brackets, &self.folded_lines)
+                .len()
+        } else {
+            line_ranges(&self.content).len()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn json_context_menu_for_offset(
+        &self,
+        offset: usize,
+    ) -> Option<code_editor::JsonCopyContext> {
+        if !self.multiline || self.code_mode != CodeMode::Json {
+            return None;
+        }
+        let structure = code_editor::analyze_json_structure(&self.content);
+        let sel = (!self.selected_range.is_empty()).then_some(&self.selected_range);
+        code_editor::build_json_copy_context(&self.content, &structure, Some(offset), sel)
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.multiline || self.code_mode != CodeMode::Json {
+            return;
+        }
+        let char_offset = match self.json_char_offset_at_position(event.position) {
+            Some((off, None)) => Some(off),
+            _ => None,
+        };
+        let structure = code_editor::analyze_json_structure(&self.content);
+        let sel = (!self.selected_range.is_empty()).then_some(&self.selected_range);
+        if let Some(copy) =
+            code_editor::build_json_copy_context(&self.content, &structure, char_offset, sel)
+        {
+            window.focus(&self.focus_handle, cx);
+            cx.stop_propagation();
+            cx.emit(TextInputEvent::OpenJsonContextMenu {
+                position: event.position,
+                copy,
+            });
+        }
+    }
+
+    fn toggle_json_fold_line(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+        if !self.folded_lines.remove(&line_idx) {
+            self.folded_lines.insert(line_idx);
+        }
+        self.hovered_bracket = None;
+        cx.notify();
+    }
+
+    fn prune_folds_for_edit(&mut self) {
+        if self.folded_lines.is_empty() {
+            return;
+        }
+        if !self.multiline || self.code_mode != CodeMode::Json {
+            self.folded_lines.clear();
+            return;
+        }
+        let structure = code_editor::analyze_json_structure(&self.content);
+        let cursor = self.cursor_offset();
+        let cursor_line = find_line_index(&line_ranges(&self.content), cursor);
+        self.folded_lines.retain(|&open_line| {
+            structure.brackets.iter().any(|b| {
+                b.open_line == open_line
+                    && b.close_line > b.open_line
+                    && !(cursor_line > b.open_line && cursor_line <= b.close_line)
+            })
+        });
+    }
+
+    fn ensure_cursor_unfolded(&mut self, offset: usize) {
+        if self.folded_lines.is_empty() || !self.multiline || self.code_mode != CodeMode::Json {
+            return;
+        }
+        let structure = code_editor::analyze_json_structure(&self.content);
+        let cursor_line = find_line_index(&line_ranges(&self.content), offset);
+        self.folded_lines.retain(|&open_line| {
+            !structure.brackets.iter().any(|b| {
+                b.open_line == open_line
+                    && b.close_line > b.open_line
+                    && cursor_line > b.open_line
+                    && cursor_line <= b.close_line
+            })
+        });
+    }
+
+    fn json_char_offset_at_position(&self, position: Point<Pixels>) -> Option<(usize, Option<usize>)> {
+        let bounds = self.last_bounds?;
+        if self.last_lines.is_empty() || self.last_visible_meta.is_empty() || self.content.is_empty() {
+            return None;
+        }
+        if position.y < bounds.top() || self.last_line_height <= px(0.0) {
+            return None;
+        }
+        let visual_idx = ((position.y - bounds.top()) / self.last_line_height).floor().max(0.0) as usize;
+        if visual_idx >= self.last_visible_meta.len() {
+            return None;
+        }
+        let (line_idx, start, end, text_width, is_folded) = self.last_visible_meta[visual_idx];
+        let (_, shaped) = &self.last_lines[visual_idx];
+        let x = position.x - bounds.left();
+        if is_folded && x > text_width && x <= shaped.width {
+            return Some((end, Some(line_idx)));
+        }
+        if x < px(0.0) || x > text_width {
+            return None;
+        }
+        let line_len = end - start;
+        let mut local = shaped.closest_index_for_x(x).min(line_len);
+        let slice = &self.content[start..end];
+        if local > 0 && x < shaped.x_for_index(local) {
+            local = slice[..local]
+                .char_indices()
+                .next_back()
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+        }
+        let byte_offset = start + local;
+        if byte_offset < end {
+            Some((byte_offset, None))
+        } else {
+            None
+        }
+    }
+
     fn js_autocomplete_matches(&self) -> Option<(Vec<code_editor::JsCompletion>, Range<usize>)> {
         if !self.multiline
             || self.code_mode != CodeMode::JavaScript
@@ -524,6 +679,8 @@ impl TextInputView {
         }
         self.autocomplete_dismissed = false;
         self.autocomplete_index = 0;
+        self.hovered_bracket = None;
+        self.prune_folds_for_edit();
         if self.find_bar_open {
             self.refresh_find_matches();
         }
@@ -564,6 +721,8 @@ impl TextInputView {
         self.marked_range = None;
         self.autocomplete_dismissed = false;
         self.autocomplete_index = 0;
+        self.hovered_bracket = None;
+        self.prune_folds_for_edit();
         if self.find_bar_open {
             self.refresh_find_matches();
         }
@@ -585,6 +744,8 @@ impl TextInputView {
         self.marked_range = None;
         self.autocomplete_dismissed = false;
         self.autocomplete_index = 0;
+        self.hovered_bracket = None;
+        self.prune_folds_for_edit();
         if self.find_bar_open {
             self.refresh_find_matches();
         }
@@ -606,6 +767,8 @@ impl TextInputView {
         self.marked_range = None;
         self.autocomplete_dismissed = false;
         self.autocomplete_index = 0;
+        self.hovered_bracket = None;
+        self.prune_folds_for_edit();
         if self.find_bar_open {
             self.refresh_find_matches();
         }
@@ -1240,6 +1403,15 @@ impl TextInputView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.multiline
+            && self.code_mode == CodeMode::Json
+            && event.click_count == 1
+            && let Some((_, Some(folded_line))) = self.json_char_offset_at_position(event.position)
+        {
+            self.toggle_json_fold_line(folded_line, cx);
+            window.focus(&self.focus_handle, cx);
+            return;
+        }
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
         let idx = self.index_for_mouse_position(event.position);
@@ -1295,10 +1467,23 @@ impl TextInputView {
                     self.select_to(idx, window, cx);
                 }
             }
+        } else if self.multiline && self.code_mode == CodeMode::Json && !self.content.is_empty() {
+            let next = match self.json_char_offset_at_position(event.position) {
+                Some((off, None)) => {
+                    let structure = code_editor::analyze_json_structure(&self.content);
+                    structure.bracket_at(off).map(|(_, b)| b.clone())
+                }
+                _ => None,
+            };
+            if self.hovered_bracket != next {
+                self.hovered_bracket = next;
+                cx.notify();
+            }
         }
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.ensure_cursor_unfolded(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -1306,6 +1491,7 @@ impl TextInputView {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.ensure_cursor_unfolded(offset);
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -1742,6 +1928,7 @@ struct TextElement {
 
 struct PrepaintState {
     lines: Vec<(usize, ShapedLine)>,
+    visible_meta: Vec<(usize, usize, usize, Pixels, bool)>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     highlights: Vec<PaintQuad>,
@@ -1773,7 +1960,18 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let input = self.input.read(cx);
         let line_count = if input.multiline {
-            line_ranges(&input.content).len().max(1)
+            if input.code_mode == CodeMode::Json && !input.folded_lines.is_empty() {
+                let structure = code_editor::analyze_json_structure(&input.content);
+                code_editor::compute_visible_lines(
+                    &input.content,
+                    &structure.brackets,
+                    &input.folded_lines,
+                )
+                .len()
+                .max(1)
+            } else {
+                line_ranges(&input.content).len().max(1)
+            }
         } else {
             1
         };
@@ -1812,6 +2010,8 @@ impl Element for TextElement {
         } else {
             Vec::new()
         };
+        let folded_lines = input.folded_lines.clone();
+        let hovered_bracket = input.hovered_bracket.clone();
         let font_size_px = input.font_size_px;
         let mut scroll_x = if multiline { px(0.0) } else { input.scroll_x };
         let find_matches = if input.find_bar_open {
@@ -1844,20 +2044,46 @@ impl Element for TextElement {
             None
         };
 
-        let ranges = if multiline {
-            line_ranges(&display_text)
+        let visible_lines: Vec<code_editor::VisibleFoldLine> = if multiline {
+            if !is_placeholder && code_mode == CodeMode::Json {
+                let structure = code_editor::analyze_json_structure(&display_text);
+                code_editor::compute_visible_lines(&display_text, &structure.brackets, &folded_lines)
+            } else {
+                line_ranges(&display_text)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(line_idx, (start, end))| code_editor::VisibleFoldLine {
+                        line_idx,
+                        start,
+                        end,
+                        fold_pair: None,
+                        is_folded: false,
+                        fold_summary: None,
+                    })
+                    .collect()
+            }
         } else {
-            vec![(0, display_text.len())]
+            vec![code_editor::VisibleFoldLine {
+                line_idx: 0,
+                start: 0,
+                end: display_text.len(),
+                fold_pair: None,
+                is_folded: false,
+                fold_summary: None,
+            }]
         };
 
-        let mut lines = Vec::with_capacity(ranges.len());
+        let mut lines = Vec::with_capacity(visible_lines.len());
+        let mut visible_meta = Vec::with_capacity(visible_lines.len());
         let mut selections = Vec::new();
         let mut highlights = Vec::new();
         let mut var_highlights = Vec::new();
         let mut match_highlights = Vec::new();
         let mut cursor_quad = None;
 
-        for (idx, (start, end)) in ranges.iter().copied().enumerate() {
+        for (idx, vline) in visible_lines.into_iter().enumerate() {
+            let start = vline.start;
+            let end = vline.end;
             let slice = &display_text[start..end];
             let base_run = TextRun {
                 len: slice.len(),
@@ -1910,10 +2136,22 @@ impl Element for TextElement {
             } else if !is_placeholder && code_mode == CodeMode::Json && !slice.is_empty() {
                 code_editor::tokenize_json_line(slice)
                     .into_iter()
-                    .map(|span| TextRun {
-                        len: span.range.len(),
-                        color: theme::syntax_color(span.kind).into(),
-                        ..base_run.clone()
+                    .map(|span| {
+                        let abs_pos = start + span.range.start;
+                        let is_matched_bracket = hovered_bracket.as_ref().is_some_and(|b| {
+                            span.range.len() == 1
+                                && (abs_pos == b.open_offset || abs_pos == b.close_offset)
+                        });
+                        let color = if is_matched_bracket {
+                            theme::bracket_match_color()
+                        } else {
+                            theme::syntax_color(span.kind)
+                        };
+                        TextRun {
+                            len: span.range.len(),
+                            color: color.into(),
+                            ..base_run.clone()
+                        }
                     })
                     .collect()
             } else if !is_placeholder && code_mode == CodeMode::JavaScript && !slice.is_empty() {
@@ -1959,9 +2197,24 @@ impl Element for TextElement {
                 vec![base_run]
             };
 
+            let mut shaped_text = slice.to_string();
+            let mut final_runs = runs;
+            if let Some(summary) = &vline.fold_summary {
+                shaped_text.push_str(summary);
+                final_runs.push(TextRun {
+                    len: summary.len(),
+                    font: font.clone(),
+                    color: theme::text_muted().into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                });
+            }
+
             let shaped = window
                 .text_system()
-                .shape_line(SharedString::from(slice.to_string()), font_size, &runs, None);
+                .shape_line(SharedString::from(shaped_text), font_size, &final_runs, None);
+            let text_width = shaped.x_for_index(slice.len());
             let top = bounds.top() + line_height * idx as f32;
 
             if !multiline {
@@ -2090,11 +2343,31 @@ impl Element for TextElement {
                 ));
             }
 
+            if let Some(bracket) = hovered_bracket.as_ref()
+                && !is_placeholder
+            {
+                for offset in [bracket.open_offset, bracket.close_offset] {
+                    if offset >= start && offset < end {
+                        let s = offset - start;
+                        let e = (s + 1).min(slice.len());
+                        match_highlights.push(fill(
+                            Bounds::from_corners(
+                                point(draw_left + shaped.x_for_index(s), top),
+                                point(draw_left + shaped.x_for_index(e), top + line_height),
+                            ),
+                            theme::bracket_match_bg(),
+                        ));
+                    }
+                }
+            }
+
             lines.push((start, shaped));
+            visible_meta.push((vline.line_idx, start, end, text_width, vline.is_folded));
         }
 
         PrepaintState {
             lines,
+            visible_meta,
             cursor: cursor_quad,
             selections,
             highlights,
@@ -2123,6 +2396,7 @@ impl Element for TextElement {
             cx,
         );
         let lines = std::mem::take(&mut prepaint.lines);
+        let visible_meta = std::mem::take(&mut prepaint.visible_meta);
         let line_height = prepaint.line_height;
         let scroll_x = prepaint.scroll_x;
         let is_focused = focus_handle.is_focused(window);
@@ -2167,6 +2441,7 @@ impl Element for TextElement {
 
         self.input.update(cx, |input, _cx| {
             input.last_lines = lines;
+            input.last_visible_meta = visible_meta;
             input.last_bounds = Some(bounds);
             input.last_line_height = line_height;
             input.scroll_x = scroll_x;
@@ -2231,6 +2506,7 @@ impl Render for TextInputView {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::submit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move));
@@ -2249,12 +2525,12 @@ impl Render for TextInputView {
 
         if self.multiline {
             let line_height_px = line_height_for_font(self.font_size_px);
-            let line_count = line_ranges(&self.content).len().max(1);
+            let is_json_mode = self.code_mode == CodeMode::Json;
             let mut gutter = div()
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
-                .w(px(36.0))
+                .w(if is_json_mode { px(52.0) } else { px(36.0) })
                 .pr(px(8.0))
                 .mr(px(8.0))
                 .border_r_1()
@@ -2262,14 +2538,72 @@ impl Render for TextInputView {
                 .items_end()
                 .text_xs()
                 .text_color(theme::gutter_text());
-            for num in 1..=line_count {
-                gutter = gutter.child(
-                    div()
-                        .h(px(line_height_px))
-                        .flex()
-                        .items_center()
-                        .child(format!("{num}")),
+            if is_json_mode {
+                let structure = code_editor::analyze_json_structure(&self.content);
+                let visible = code_editor::compute_visible_lines(
+                    &self.content,
+                    &structure.brackets,
+                    &self.folded_lines,
                 );
+                let entity_id = cx.entity_id();
+                for vline in visible {
+                    let line_idx = vline.line_idx;
+                    let mut row = div()
+                        .h(px(line_height_px))
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(2.0))
+                        .child(format!("{}", line_idx + 1));
+                    if vline.fold_pair.is_some() {
+                        let is_folded = vline.is_folded;
+                        row = row.child(
+                            div()
+                                .id(SharedString::from(format!("ti-fold-{entity_id}-{line_idx}")))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_elevated()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_json_fold_line(line_idx, cx);
+                                }))
+                                .child(icon(
+                                    if is_folded {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    },
+                                    11.0,
+                                    if is_folded {
+                                        theme::accent_primary()
+                                    } else {
+                                        theme::gutter_text()
+                                    },
+                                )),
+                        );
+                    } else {
+                        row = row.child(div().w(px(14.0)).flex_shrink_0());
+                    }
+                    gutter = gutter.child(row);
+                }
+            } else {
+                let line_count = line_ranges(&self.content).len().max(1);
+                for num in 1..=line_count {
+                    gutter = gutter.child(
+                        div()
+                            .h(px(line_height_px))
+                            .flex()
+                            .items_center()
+                            .child(format!("{num}")),
+                    );
+                }
             }
 
             let editor_scroll = div()
@@ -2678,6 +3012,37 @@ mod tests {
 
             view.set_text("const x = 'pm.glob", cx);
             assert!(view.active_js_completions().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn json_code_input_folds_and_unfolds_objects_and_arrays(cx: &mut TestAppContext) {
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| TextInputView::new_code("JSON", CodeMode::Json, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let input = window.root(&mut vcx).unwrap();
+        let sample = "{\n  \"a\": {\n    \"x\": 1\n  },\n  \"b\": [\n    1,\n    2\n  ]\n}";
+
+        input.update(&mut vcx, |view, cx| {
+            view.set_text(sample, cx);
+            assert_eq!(view.visible_line_count(), 9);
+            view.toggle_fold_line(1, cx);
+            assert_eq!(view.folded_lines_count(), 1);
+            assert_eq!(view.visible_line_count(), 7);
+            view.toggle_fold_line(1, cx);
+            assert_eq!(view.folded_lines_count(), 0);
+            assert_eq!(view.visible_line_count(), 9);
+
+            view.toggle_fold_line(0, cx);
+            assert_eq!(view.visible_line_count(), 1);
+            view.set_text("{}", cx);
+            assert_eq!(view.folded_lines_count(), 0);
         });
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1229,6 +1230,533 @@ pub fn find_js_completions(
     Some((start..clamped, exact_prefix))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonValueKind {
+    String,
+    Number,
+    Bool,
+    Null,
+    Object,
+    Array,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonFieldEntry {
+    pub key_range: Range<usize>,
+    pub key_name: String,
+    pub value_range: Range<usize>,
+    pub value_kind: JsonValueKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonBracketPair {
+    pub open_offset: usize,
+    pub close_offset: usize,
+    pub open_line: usize,
+    pub close_line: usize,
+    pub is_object: bool,
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonValueEntry {
+    pub range: Range<usize>,
+    pub kind: JsonValueKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JsonStructure {
+    pub fields: Vec<JsonFieldEntry>,
+    pub values: Vec<JsonValueEntry>,
+    pub brackets: Vec<JsonBracketPair>,
+}
+
+impl JsonStructure {
+    pub fn field_at_key(&self, offset: usize) -> Option<(usize, &JsonFieldEntry)> {
+        self.fields
+            .iter()
+            .enumerate()
+            .find(|(_, f)| offset >= f.key_range.start && offset < f.key_range.end)
+    }
+
+    pub fn value_at(&self, offset: usize) -> Option<&JsonValueEntry> {
+        self.values
+            .iter()
+            .find(|v| offset >= v.range.start && offset < v.range.end)
+    }
+
+    pub fn bracket_at(&self, offset: usize) -> Option<(usize, &JsonBracketPair)> {
+        self.brackets
+            .iter()
+            .enumerate()
+            .find(|(_, b)| offset == b.open_offset || offset == b.close_offset)
+    }
+
+    pub fn enclosing_object_at(&self, offset: usize) -> Option<&JsonBracketPair> {
+        self.brackets
+            .iter()
+            .filter(|b| b.is_object && b.open_offset <= offset && offset <= b.close_offset)
+            .min_by_key(|b| b.close_offset - b.open_offset)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibleFoldLine {
+    pub line_idx: usize,
+    pub start: usize,
+    pub end: usize,
+    pub fold_pair: Option<JsonBracketPair>,
+    pub is_folded: bool,
+    pub fold_summary: Option<String>,
+}
+
+struct JsonScanner<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    out: JsonStructure,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+            line: 0,
+            out: JsonStructure::default(),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn scan_string(&mut self) -> Option<Range<usize>> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        self.advance();
+        let mut escaped = false;
+        while let Some(b) = self.advance() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return Some(start..self.pos);
+            }
+        }
+        Some(start..self.pos)
+    }
+
+    fn scan_number(&mut self) -> Range<usize> {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        start..self.pos
+    }
+
+    fn scan_keyword(&mut self, word: &[u8]) -> Option<Range<usize>> {
+        if self.bytes[self.pos..].starts_with(word) {
+            let start = self.pos;
+            self.pos += word.len();
+            let next = self.peek();
+            if next.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_')) {
+                return Some(start..self.pos);
+            }
+            self.pos = start;
+        }
+        None
+    }
+
+    fn scan_value(&mut self) -> Option<(Range<usize>, JsonValueKind)> {
+        self.skip_ws();
+        let b = self.peek()?;
+        match b {
+            b'{' => Some(self.scan_object()),
+            b'[' => Some(self.scan_array()),
+            b'"' => {
+                let range = self.scan_string()?;
+                self.out.values.push(JsonValueEntry {
+                    range: range.clone(),
+                    kind: JsonValueKind::String,
+                });
+                Some((range, JsonValueKind::String))
+            }
+            b'-' | b'0'..=b'9' => {
+                let range = self.scan_number();
+                self.out.values.push(JsonValueEntry {
+                    range: range.clone(),
+                    kind: JsonValueKind::Number,
+                });
+                Some((range, JsonValueKind::Number))
+            }
+            b't' => {
+                let range = self.scan_keyword(b"true")?;
+                self.out.values.push(JsonValueEntry {
+                    range: range.clone(),
+                    kind: JsonValueKind::Bool,
+                });
+                Some((range, JsonValueKind::Bool))
+            }
+            b'f' => {
+                let range = self.scan_keyword(b"false")?;
+                self.out.values.push(JsonValueEntry {
+                    range: range.clone(),
+                    kind: JsonValueKind::Bool,
+                });
+                Some((range, JsonValueKind::Bool))
+            }
+            b'n' => {
+                let range = self.scan_keyword(b"null")?;
+                self.out.values.push(JsonValueEntry {
+                    range: range.clone(),
+                    kind: JsonValueKind::Null,
+                });
+                Some((range, JsonValueKind::Null))
+            }
+            _ => {
+                self.advance();
+                None
+            }
+        }
+    }
+
+    fn scan_object(&mut self) -> (Range<usize>, JsonValueKind) {
+        let open_offset = self.pos;
+        let open_line = self.line;
+        self.advance();
+        let mut item_count = 0usize;
+        let mut closed = false;
+        let mut close_offset = open_offset;
+        let mut close_line = open_line;
+
+        loop {
+            self.skip_ws();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b'}' {
+                close_offset = self.pos;
+                close_line = self.line;
+                self.advance();
+                closed = true;
+                break;
+            }
+            if b == b',' {
+                self.advance();
+                continue;
+            }
+            if b == b'"' {
+                let Some(key_range) = self.scan_string() else {
+                    break;
+                };
+                self.skip_ws();
+                if self.peek() == Some(b':') {
+                    self.advance();
+                    let raw_key = &self.text[key_range.clone()];
+                    let key_name = serde_json::from_str::<String>(raw_key).unwrap_or_else(|_| {
+                        raw_key
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .unwrap_or(raw_key)
+                            .to_string()
+                    });
+                    if let Some((value_range, value_kind)) = self.scan_value() {
+                        item_count += 1;
+                        self.out.fields.push(JsonFieldEntry {
+                            key_range,
+                            key_name,
+                            value_range,
+                            value_kind,
+                        });
+                    }
+                } else {
+                    self.out.values.push(JsonValueEntry {
+                        range: key_range,
+                        kind: JsonValueKind::String,
+                    });
+                }
+            } else {
+                let _ = self.scan_value();
+            }
+        }
+
+        if closed {
+            self.out.brackets.push(JsonBracketPair {
+                open_offset,
+                close_offset,
+                open_line,
+                close_line,
+                is_object: true,
+                item_count,
+            });
+            (open_offset..(close_offset + 1), JsonValueKind::Object)
+        } else {
+            (open_offset..self.pos, JsonValueKind::Object)
+        }
+    }
+
+    fn scan_array(&mut self) -> (Range<usize>, JsonValueKind) {
+        let open_offset = self.pos;
+        let open_line = self.line;
+        self.advance();
+        let mut item_count = 0usize;
+        let mut closed = false;
+        let mut close_offset = open_offset;
+        let mut close_line = open_line;
+
+        loop {
+            self.skip_ws();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b']' {
+                close_offset = self.pos;
+                close_line = self.line;
+                self.advance();
+                closed = true;
+                break;
+            }
+            if b == b',' {
+                self.advance();
+                continue;
+            }
+            if self.scan_value().is_some() {
+                item_count += 1;
+            }
+        }
+
+        if closed {
+            self.out.brackets.push(JsonBracketPair {
+                open_offset,
+                close_offset,
+                open_line,
+                close_line,
+                is_object: false,
+                item_count,
+            });
+            (open_offset..(close_offset + 1), JsonValueKind::Array)
+        } else {
+            (open_offset..self.pos, JsonValueKind::Array)
+        }
+    }
+}
+
+pub fn analyze_json_structure(text: &str) -> JsonStructure {
+    let mut scanner = JsonScanner::new(text);
+    while scanner.pos < scanner.bytes.len() {
+        scanner.skip_ws();
+        if scanner.pos >= scanner.bytes.len() {
+            break;
+        }
+        let _ = scanner.scan_value();
+    }
+    scanner.out
+}
+
+pub fn compute_visible_lines(
+    text: &str,
+    brackets: &[JsonBracketPair],
+    folded_lines: &HashSet<usize>,
+) -> Vec<VisibleFoldLine> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            ranges.push((start, idx));
+            start = idx + 1;
+        }
+    }
+    ranges.push((start, text.len()));
+
+    let mut fold_by_line: HashMap<usize, &JsonBracketPair> = HashMap::new();
+    for pair in brackets {
+        if pair.close_line > pair.open_line {
+            fold_by_line
+                .entry(pair.open_line)
+                .and_modify(|existing| {
+                    if pair.close_line > existing.close_line {
+                        *existing = pair;
+                    }
+                })
+                .or_insert(pair);
+        }
+    }
+
+    let mut visible = Vec::with_capacity(ranges.len());
+    let mut line_idx = 0usize;
+    while line_idx < ranges.len() {
+        let (l_start, l_end) = ranges[line_idx];
+        let pair = fold_by_line.get(&line_idx).copied();
+        let is_folded = pair.is_some() && folded_lines.contains(&line_idx);
+        let fold_summary = if let (true, Some(p)) = (is_folded, pair) {
+            let close_char = if p.is_object { '}' } else { ']' };
+            let after_close = ranges
+                .get(p.close_line)
+                .map(|(_, c_end)| &text[(p.close_offset + 1).min(*c_end)..*c_end])
+                .unwrap_or("");
+            let comma = if after_close.trim_start().starts_with(',') {
+                ","
+            } else {
+                ""
+            };
+            let label = if p.item_count == 0 {
+                format!("{close_char}{comma}")
+            } else if p.is_object {
+                let unit = if p.item_count == 1 { "key" } else { "keys" };
+                format!(" … {} {unit} {close_char}{comma}", p.item_count)
+            } else {
+                let unit = if p.item_count == 1 { "item" } else { "items" };
+                format!(" … {} {unit} {close_char}{comma}", p.item_count)
+            };
+            Some(label)
+        } else {
+            None
+        };
+        visible.push(VisibleFoldLine {
+            line_idx,
+            start: l_start,
+            end: l_end,
+            fold_pair: pair.cloned(),
+            is_folded,
+            fold_summary,
+        });
+        if is_folded
+            && let Some(p) = pair
+        {
+            line_idx = p.close_line + 1;
+        } else {
+            line_idx += 1;
+        }
+    }
+
+    visible
+}
+
+pub fn format_json_copy_value(text: &str, range: Range<usize>, kind: JsonValueKind) -> String {
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len()).max(start);
+    let raw = &text[start..end];
+    match kind {
+        JsonValueKind::String => serde_json::from_str::<String>(raw).unwrap_or_else(|_| {
+            raw.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(raw)
+                .to_string()
+        }),
+        JsonValueKind::Object | JsonValueKind::Array => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| raw.to_string()),
+        JsonValueKind::Number | JsonValueKind::Bool | JsonValueKind::Null => raw.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonCopyContext {
+    pub copy_value: Option<String>,
+    pub copy_object: Option<String>,
+    pub copy_key: Option<String>,
+    pub copy_selection: Option<String>,
+}
+
+pub fn build_json_copy_context(
+    text: &str,
+    structure: &JsonStructure,
+    char_offset: Option<usize>,
+    selected_range: Option<&Range<usize>>,
+) -> Option<JsonCopyContext> {
+    let copy_selection = selected_range
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let s = r.start.min(text.len());
+            let e = r.end.min(text.len()).max(s);
+            text[s..e].to_string()
+        });
+
+    let mut copy_value = None;
+    let mut copy_object = None;
+    let mut copy_key = None;
+
+    if let Some(off) = char_offset {
+        let enclosing = structure.enclosing_object_at(off).map(|pair| {
+            format_json_copy_value(
+                text,
+                pair.open_offset..(pair.close_offset + 1),
+                JsonValueKind::Object,
+            )
+        });
+
+        if let Some((_, field)) = structure.field_at_key(off) {
+            let val_text = format_json_copy_value(text, field.value_range.clone(), field.value_kind);
+            copy_key = Some(field.key_name.clone());
+            if field.value_kind == JsonValueKind::Object {
+                copy_object = Some(val_text);
+            } else {
+                copy_value = Some(val_text);
+                copy_object = enclosing;
+            }
+        } else if let Some((_, pair)) = structure.bracket_at(off)
+            && pair.is_object
+        {
+            copy_object = Some(format_json_copy_value(
+                text,
+                pair.open_offset..(pair.close_offset + 1),
+                JsonValueKind::Object,
+            ));
+        } else if let Some(val) = structure.value_at(off) {
+            copy_value = Some(format_json_copy_value(text, val.range.clone(), val.kind));
+            copy_object = enclosing;
+        } else {
+            copy_object = enclosing;
+        }
+    }
+
+    if copy_value.is_none()
+        && copy_object.is_none()
+        && copy_key.is_none()
+        && copy_selection.is_none()
+    {
+        return None;
+    }
+    Some(JsonCopyContext {
+        copy_value,
+        copy_object,
+        copy_key,
+        copy_selection,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepairToken {
     LBrace,
@@ -1709,5 +2237,49 @@ mod tests {
         assert!(find_js_completions("const s = 'pm.res", 17).is_none());
         assert!(find_js_completions("// pm.res", 9).is_none());
         assert!(find_js_completions("pm.response.json()", 18).is_none());
+    }
+
+    #[test]
+    fn analyze_json_structure_extracts_fields_values_brackets_and_folds() {
+        let json = "{\n  \"name\": \"Alice\\nSmith\",\n  \"count\": 42,\n  \"user\": {\n    \"id\": 1\n  },\n  \"tags\": [\n    \"a\",\n    \"b\"\n  ]\n}";
+        let structure = analyze_json_structure(json);
+
+        let name_field = structure.fields.iter().find(|f| f.key_name == "name").unwrap();
+        assert_eq!(name_field.value_kind, JsonValueKind::String);
+        assert_eq!(
+            format_json_copy_value(json, name_field.value_range.clone(), name_field.value_kind),
+            "Alice\nSmith"
+        );
+
+        let count_field = structure.fields.iter().find(|f| f.key_name == "count").unwrap();
+        assert_eq!(count_field.value_kind, JsonValueKind::Number);
+        assert_eq!(
+            format_json_copy_value(json, count_field.value_range.clone(), count_field.value_kind),
+            "42"
+        );
+
+        let user_field = structure.fields.iter().find(|f| f.key_name == "user").unwrap();
+        assert_eq!(user_field.value_kind, JsonValueKind::Object);
+        let copied_obj =
+            format_json_copy_value(json, user_field.value_range.clone(), user_field.value_kind);
+        assert_eq!(copied_obj, "{\n  \"id\": 1\n}");
+
+        let (b_idx, root_pair) = structure.bracket_at(0).unwrap();
+        assert_eq!(structure.bracket_at(root_pair.close_offset).unwrap().0, b_idx);
+        assert!(root_pair.is_object);
+        assert_eq!(root_pair.item_count, 4);
+
+        let mut folded = HashSet::new();
+        folded.insert(3);
+        let visible = compute_visible_lines(json, &structure.brackets, &folded);
+        assert_eq!(visible.len(), 9);
+        assert!(visible[3].is_folded);
+        assert_eq!(visible[3].fold_summary.as_deref(), Some(" … 1 key },"));
+
+        let mut folded_arr = HashSet::new();
+        folded_arr.insert(6);
+        let visible_arr = compute_visible_lines(json, &structure.brackets, &folded_arr);
+        assert_eq!(visible_arr.len(), 8);
+        assert_eq!(visible_arr[6].fold_summary.as_deref(), Some(" … 2 items ]"));
     }
 }
