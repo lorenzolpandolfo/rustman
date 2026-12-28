@@ -13,4 +13,5 @@ pub mod runner_view;
 pub mod script_editor;
 pub mod sidebar;
 pub mod text_input;
+pub mod var_autocomplete;
 pub mod variables_modal;

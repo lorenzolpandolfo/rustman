@@ -54,6 +54,12 @@ impl HistoryState {
         self.error.as_deref()
     }
 
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        if self.error.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn load(&mut self, cx: &mut Context<Self>) {
         let storage = cx.global::<StorageService>().clone();
         cx.spawn(async move |this, cx| {

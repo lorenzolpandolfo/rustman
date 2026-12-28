@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui::Global;
 use serde::Serialize;
 
-use crate::models::collection::Collection;
+use crate::models::collection::{Collection, SavedRequest};
 use crate::models::history::{HistoryEntry, HistorySummary};
 use crate::models::variable::Variable;
 
@@ -38,6 +38,12 @@ pub trait StorageBackend: Send + Sync {
     fn load_collections(&self) -> Result<Vec<Collection>, StorageError>;
     fn save_collection(&self, collection: &Collection) -> Result<(), StorageError>;
     fn delete_collection(&self, collection_id: &str) -> Result<(), StorageError>;
+    fn load_root_requests(&self) -> Result<Vec<SavedRequest>, StorageError> {
+        Ok(Vec::new())
+    }
+    fn save_root_requests(&self, _requests: &[SavedRequest]) -> Result<(), StorageError> {
+        Ok(())
+    }
     fn load_globals(&self) -> Result<Vec<Variable>, StorageError>;
     fn save_globals(&self, vars: &[Variable]) -> Result<(), StorageError>;
     fn load_history_index(&self) -> Result<Vec<HistorySummary>, StorageError>;
@@ -78,6 +84,10 @@ impl JsonFileStorage {
         self.base_dir.join("globals.json")
     }
 
+    fn root_requests_path(&self) -> PathBuf {
+        self.base_dir.join("root_requests.json")
+    }
+
     fn history_dir(&self) -> PathBuf {
         self.base_dir.join("history")
     }
@@ -99,13 +109,15 @@ impl JsonFileStorage {
         std::fs::create_dir_all(&dir)
             .map_err(|err| StorageError(format!("Failed to create history dir: {err}")))?;
         let target = self.history_index_path();
-        let temp = dir.join("index.json.tmp");
+        let temp = dir.join(format!("index.{}.json.tmp", uuid::Uuid::new_v4()));
         let raw = serde_json::to_string_pretty(index)
             .map_err(|err| StorageError(format!("Failed to serialize history index: {err}")))?;
         std::fs::write(&temp, raw)
             .map_err(|err| StorageError(format!("Failed to write temp history index: {err}")))?;
-        std::fs::rename(&temp, &target)
-            .map_err(|err| StorageError(format!("Failed to persist history index: {err}")))?;
+        if let Err(err) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(StorageError(format!("Failed to persist history index: {err}")));
+        }
         Ok(())
     }
 }
@@ -148,13 +160,15 @@ impl StorageBackend for JsonFileStorage {
         std::fs::create_dir_all(&dir)
             .map_err(|err| StorageError(format!("Failed to create collections dir: {err}")))?;
         let target = self.collection_path(&collection.id);
-        let temp = dir.join(format!("{}.json.tmp", collection.id));
+        let temp = dir.join(format!("{}.{}.json.tmp", collection.id, uuid::Uuid::new_v4()));
         let raw = serde_json::to_string_pretty(collection)
             .map_err(|err| StorageError(format!("Failed to serialize collection: {err}")))?;
         std::fs::write(&temp, raw)
             .map_err(|err| StorageError(format!("Failed to write temp file: {err}")))?;
-        std::fs::rename(&temp, &target)
-            .map_err(|err| StorageError(format!("Failed to persist collection: {err}")))?;
+        if let Err(err) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(StorageError(format!("Failed to persist collection: {err}")));
+        }
         Ok(())
     }
 
@@ -168,6 +182,37 @@ impl StorageBackend for JsonFileStorage {
                 collection_id
             ))),
         }
+    }
+
+    fn load_root_requests(&self) -> Result<Vec<SavedRequest>, StorageError> {
+        let path = self.root_requests_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|err| StorageError(format!("Failed to read root_requests.json: {err}")))?;
+        serde_json::from_str(&raw)
+            .map_err(|err| StorageError(format!("Failed to parse root_requests.json: {err}")))
+    }
+
+    fn save_root_requests(&self, requests: &[SavedRequest]) -> Result<(), StorageError> {
+        std::fs::create_dir_all(&self.base_dir)
+            .map_err(|err| StorageError(format!("Failed to create data dir: {err}")))?;
+        let target = self.root_requests_path();
+        let temp = self
+            .base_dir
+            .join(format!("root_requests.{}.json.tmp", uuid::Uuid::new_v4()));
+        let raw = serde_json::to_string_pretty(requests)
+            .map_err(|err| StorageError(format!("Failed to serialize root requests: {err}")))?;
+        std::fs::write(&temp, raw)
+            .map_err(|err| StorageError(format!("Failed to write temp root requests: {err}")))?;
+        if let Err(err) = std::fs::rename(&temp, &target) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(StorageError(format!(
+                "Failed to persist root requests: {err}"
+            )));
+        }
+        Ok(())
     }
 
     fn load_globals(&self) -> Result<Vec<Variable>, StorageError> {
@@ -309,6 +354,14 @@ impl StorageService {
         self.backend.delete_collection(collection_id)
     }
 
+    pub fn load_root_requests(&self) -> Result<Vec<SavedRequest>, StorageError> {
+        self.backend.load_root_requests()
+    }
+
+    pub fn save_root_requests(&self, requests: &[SavedRequest]) -> Result<(), StorageError> {
+        self.backend.save_root_requests(requests)
+    }
+
     pub fn load_globals(&self) -> Result<Vec<Variable>, StorageError> {
         self.backend.load_globals()
     }
@@ -436,5 +489,30 @@ mod tests {
         storage.clear_history().unwrap();
         assert!(storage.load_history_index().unwrap().is_empty());
         assert!(storage.load_history_entry(&e3.summary.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn json_file_storage_handles_concurrent_collection_saves() {
+        let dir = TempDir::new().unwrap();
+        let storage = Arc::new(JsonFileStorage::new(dir.path().to_path_buf()));
+        let base = Collection::new("Concurrent");
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let store = storage.clone();
+            let mut col = base.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..10 {
+                    col.description = format!("thread-{idx}-step-{step}");
+                    store.save_collection(&col).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let loaded = storage.load_collections().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, base.id);
     }
 }

@@ -1,6 +1,9 @@
+use std::ops::Range;
+
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, SharedString, Subscription, Window, div, prelude::*, px, rems,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Render, Rgba, SharedString,
+    Subscription, Window, actions, div, prelude::*, px, rems, rgba,
 };
 
 use crate::components::icons::{IconName, icon};
@@ -11,6 +14,30 @@ use crate::models::http::HttpResponseData;
 use crate::models::script::ScriptRunReport;
 use crate::services::code_editor;
 use crate::state::request::RequestState;
+use crate::views::text_input::{TextInputEvent, TextInputView};
+
+actions!(response_panel, [OpenResponseFind, CloseResponseFind]);
+
+pub fn register_response_key_bindings(cx: &mut App) {
+    let mut bindings = vec![KeyBinding::new(
+        "escape",
+        CloseResponseFind,
+        Some("ResponsePanel"),
+    )];
+    #[cfg(target_os = "macos")]
+    bindings.push(KeyBinding::new(
+        "cmd-f",
+        OpenResponseFind,
+        Some("ResponsePanel"),
+    ));
+    #[cfg(not(target_os = "macos"))]
+    bindings.push(KeyBinding::new(
+        "ctrl-f",
+        OpenResponseFind,
+        Some("ResponsePanel"),
+    ));
+    cx.bind_keys(bindings);
+}
 
 #[derive(Debug, Clone)]
 pub enum ResponsePanelEvent {
@@ -24,6 +51,70 @@ pub(crate) fn decode_json_quoted_token(raw: &str) -> Option<String> {
     serde_json::from_str::<String>(raw).ok()
 }
 
+fn formatted_response_body(response: &HttpResponseData) -> (String, bool) {
+    let formatted = response.formatted_body();
+    let is_json = serde_json::from_str::<serde_json::Value>(&response.body_text).is_ok();
+    (formatted, is_json)
+}
+
+fn slice_has_match(base_offset: usize, len: usize, matches: &[Range<usize>]) -> bool {
+    let end = base_offset + len;
+    matches.iter().any(|m| m.start < end && m.end > base_offset)
+}
+
+fn render_highlighted_segments(
+    slice: &str,
+    base_offset: usize,
+    color: Rgba,
+    matches: &[Range<usize>],
+    current_match: usize,
+) -> Vec<AnyElement> {
+    let slice_end = base_offset + slice.len();
+    let mut segments = Vec::new();
+    let mut pos = 0usize;
+    for (idx, m) in matches.iter().enumerate() {
+        if m.end <= base_offset || m.start >= slice_end {
+            continue;
+        }
+        let s = m.start.saturating_sub(base_offset).max(pos);
+        let e = m.end.saturating_sub(base_offset).min(slice.len());
+        if s >= e {
+            continue;
+        }
+        if s > pos {
+            segments.push(
+                div()
+                    .text_color(color)
+                    .child(slice[pos..s].to_string())
+                    .into_any_element(),
+            );
+        }
+        let bg = if idx == current_match {
+            rgba(0xff6c3777)
+        } else {
+            rgba(0xfbbf2438)
+        };
+        segments.push(
+            div()
+                .rounded(px(2.0))
+                .bg(bg)
+                .text_color(color)
+                .child(slice[s..e].to_string())
+                .into_any_element(),
+        );
+        pos = e;
+    }
+    if pos < slice.len() {
+        segments.push(
+            div()
+                .text_color(color)
+                .child(slice[pos..].to_string())
+                .into_any_element(),
+        );
+    }
+    segments
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResponseTab {
     Body,
@@ -32,21 +123,217 @@ enum ResponseTab {
 }
 
 pub struct ResponsePanelView {
+    focus_handle: FocusHandle,
     request_state: Entity<RequestState>,
     active_tab: ResponseTab,
+    find_bar_open: bool,
+    find_query: String,
+    find_input: Option<Entity<TextInputView>>,
+    find_matches: Vec<Range<usize>>,
+    current_match: usize,
+    _find_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
 impl EventEmitter<ResponsePanelEvent> for ResponsePanelView {}
 
+impl Focusable for ResponsePanelView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl ResponsePanelView {
     pub fn new(request_state: Entity<RequestState>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&request_state, |_, _, cx| cx.notify());
+        let subscription = cx.observe(&request_state, |this, _, cx| {
+            this.refresh_find_matches(cx);
+            cx.notify();
+        });
         Self {
+            focus_handle: cx.focus_handle(),
             request_state,
             active_tab: ResponseTab::Body,
+            find_bar_open: false,
+            find_query: String::new(),
+            find_input: None,
+            find_matches: Vec::new(),
+            current_match: 0,
+            _find_subscription: None,
             _subscription: subscription,
         }
+    }
+
+    fn ensure_find_input(&mut self, cx: &mut Context<Self>) {
+        if self.find_input.is_some() {
+            return;
+        }
+        let find_input = cx.new(|cx| TextInputView::new_compact("Find in response", cx));
+        let sub = cx.subscribe(&find_input, |this, _, event, cx| match event {
+            TextInputEvent::Changed(query) => {
+                this.find_query = query.clone();
+                this.current_match = 0;
+                this.refresh_find_matches(cx);
+                cx.notify();
+            }
+            TextInputEvent::Submitted(_) => {
+                this.find_next(cx);
+            }
+            _ => {}
+        });
+        self.find_input = Some(find_input);
+        self._find_subscription = Some(sub);
+    }
+
+    fn refresh_find_matches(&mut self, cx: &App) {
+        let Some(response) = self.request_state.read(cx).response() else {
+            self.find_matches.clear();
+            self.current_match = 0;
+            return;
+        };
+        let (formatted, _) = formatted_response_body(response);
+        self.find_matches = code_editor::find_all_matches(&formatted, &self.find_query);
+        if self.find_matches.is_empty() || self.current_match >= self.find_matches.len() {
+            self.current_match = 0;
+        }
+    }
+
+    fn open_find(&mut self, _: &OpenResponseFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_find_input(cx);
+        self.find_bar_open = true;
+        if self.request_state.read(cx).response().is_some() {
+            self.active_tab = ResponseTab::Body;
+        }
+        self.refresh_find_matches(cx);
+        if let Some(find_input) = &self.find_input {
+            find_input.update(cx, |input, cx| {
+                input.select_all_text(window, cx);
+            });
+            find_input.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, _: &CloseResponseFind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_bar_open {
+            self.find_bar_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn find_next(&mut self, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        self.current_match = (self.current_match + 1) % self.find_matches.len();
+        cx.notify();
+    }
+
+    fn find_prev(&mut self, cx: &mut Context<Self>) {
+        if self.find_matches.is_empty() {
+            return;
+        }
+        if self.current_match == 0 {
+            self.current_match = self.find_matches.len() - 1;
+        } else {
+            self.current_match -= 1;
+        }
+        cx.notify();
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count_label = if self.find_matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.current_match + 1, self.find_matches.len())
+        };
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(theme::bg_surface())
+            .border_b_1()
+            .border_color(theme::border_default());
+        if let Some(find_input) = &self.find_input {
+            bar = bar
+                .child(div().flex_1().min_w_0().child(find_input.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .px(px(4.0))
+                        .child(count_label),
+                )
+                .child(
+                    div()
+                        .id("response-find-prev")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_default())
+                        .on_click(cx.listener(|this, _, _, cx| this.find_prev(cx)))
+                        .child(icon(IconName::ChevronUp, 12.0, theme::text_muted())),
+                )
+                .child(
+                    div()
+                        .id("response-find-next")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::border_default())
+                        .on_click(cx.listener(|this, _, _, cx| this.find_next(cx)))
+                        .child(icon(IconName::ChevronDown, 12.0, theme::text_muted())),
+                )
+                .child(
+                    div()
+                        .id("response-find-close")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_elevated()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_find(&CloseResponseFind, window, cx);
+                        }))
+                        .child(icon(IconName::Close, 12.0, theme::text_muted())),
+                );
+        }
+        bar.into_any_element()
+    }
+
+    #[cfg(test)]
+    pub fn is_find_bar_open(&self) -> bool {
+        self.find_bar_open
+    }
+
+    #[cfg(test)]
+    pub fn find_match_count(&self) -> usize {
+        self.find_matches.len()
+    }
+
+    #[cfg(test)]
+    pub fn find_input(&self) -> Option<&Entity<TextInputView>> {
+        self.find_input.as_ref()
     }
 
     fn set_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -225,8 +512,12 @@ impl ResponsePanelView {
         _round_bottom_right: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let formatted = response.formatted_body();
-        let is_json = serde_json::from_str::<serde_json::Value>(&response.body_text).is_ok();
+        let (formatted, is_json) = formatted_response_body(response);
+        let active_matches: &[Range<usize>] = if self.find_bar_open {
+            &self.find_matches
+        } else {
+            &[]
+        };
 
         let mut container = div()
             .id("response-body-scroll")
@@ -242,6 +533,7 @@ impl ResponsePanelView {
             .line_height(rems(1.25))
             .font_family(theme::mono_font());
 
+        let mut line_start = 0usize;
         for (idx, line) in formatted.split('\n').enumerate() {
             let line_num = div()
                 .w(px(38.0))
@@ -267,6 +559,7 @@ impl ResponsePanelView {
             if is_json && !line.is_empty() {
                 for (span_idx, span) in code_editor::tokenize_json_line(line).into_iter().enumerate()
                 {
+                    let token_offset = line_start + span.range.start;
                     let slice = &line[span.range];
                     let color = theme::syntax_color(span.kind);
                     let is_quoted = matches!(
@@ -274,27 +567,58 @@ impl ResponsePanelView {
                         code_editor::SyntaxTokenKind::JsonString
                             | code_editor::SyntaxTokenKind::JsonKey
                     );
+                    let has_match =
+                        !active_matches.is_empty() && slice_has_match(token_offset, slice.len(), active_matches);
                     if is_quoted && let Some(decoded) = decode_json_quoted_token(slice) {
+                        let mut tok = div()
+                            .id(SharedString::from(format!("resp-tok-{idx}-{span_idx}")))
+                            .max_w_full()
+                            .min_w_0()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .text_color(color)
+                            .hover(|s| s.bg(theme::active_field_bg()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(ResponsePanelEvent::OpenValueContextMenu {
+                                        position: event.position,
+                                        value: decoded.clone(),
+                                    });
+                                }),
+                            );
+                        if has_match {
+                            tok = tok
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .children(render_highlighted_segments(
+                                    slice,
+                                    token_offset,
+                                    color,
+                                    active_matches,
+                                    self.current_match,
+                                ));
+                        } else {
+                            tok = tok.child(slice.to_string());
+                        }
+                        text_row = text_row.child(tok);
+                    } else if has_match {
                         text_row = text_row.child(
                             div()
-                                .id(SharedString::from(format!("resp-tok-{idx}-{span_idx}")))
                                 .max_w_full()
                                 .min_w_0()
-                                .rounded(px(3.0))
-                                .cursor_pointer()
-                                .text_color(color)
-                                .hover(|s| s.bg(theme::active_field_bg()))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(ResponsePanelEvent::OpenValueContextMenu {
-                                            position: event.position,
-                                            value: decoded.clone(),
-                                        });
-                                    }),
-                                )
-                                .child(slice.to_string()),
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .children(render_highlighted_segments(
+                                    slice,
+                                    token_offset,
+                                    color,
+                                    active_matches,
+                                    self.current_match,
+                                )),
                         );
                     } else {
                         text_row = text_row.child(
@@ -306,6 +630,22 @@ impl ResponsePanelView {
                         );
                     }
                 }
+            } else if !active_matches.is_empty() && slice_has_match(line_start, line.len(), active_matches) {
+                text_row = text_row.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .children(render_highlighted_segments(
+                            line,
+                            line_start,
+                            theme::text_primary(),
+                            active_matches,
+                            self.current_match,
+                        )),
+                );
             } else {
                 text_row = text_row.child(
                     div()
@@ -327,9 +667,21 @@ impl ResponsePanelView {
                     .child(line_num)
                     .child(text_row),
             );
+            line_start += line.len() + 1;
         }
 
-        container
+        if self.find_bar_open {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_find_bar(cx))
+                .child(container)
+                .into_any_element()
+        } else {
+            container.into_any_element()
+        }
     }
 
     fn render_response(
@@ -534,13 +886,28 @@ impl Render for ResponsePanelView {
                 .flex()
                 .items_center()
                 .justify_center()
+                .px(px(16.0))
+                .text_center()
                 .text_sm()
                 .text_color(theme::text_muted())
-                .child("Enter a URL and click Send (or press Ctrl+O to import a cURL command).")
+                .child("Enter a URL and click Send")
                 .into_any_element()
         };
 
         div()
+            .id("response-panel-root")
+            .key_context("ResponsePanel")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::open_find))
+            .on_action(cx.listener(Self::close_find))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.focus_handle.contains_focused(window, cx) {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                }),
+            )
             .flex()
             .flex_col()
             .flex_1()

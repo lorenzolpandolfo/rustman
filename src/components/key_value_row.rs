@@ -11,6 +11,7 @@ type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 pub struct KeyValueRow {
     id: ElementId,
     enabled: bool,
+    leading_element: Option<AnyElement>,
     key_element: AnyElement,
     value_element: AnyElement,
     on_toggle: Option<ClickCallback>,
@@ -27,11 +28,17 @@ impl KeyValueRow {
         Self {
             id: id.into(),
             enabled,
+            leading_element: None,
             key_element,
             value_element,
             on_toggle: None,
             on_remove: None,
         }
+    }
+
+    pub fn leading(mut self, element: AnyElement) -> Self {
+        self.leading_element = Some(element);
+        self
     }
 
     pub fn on_toggle(
@@ -110,13 +117,16 @@ impl RenderOnce for KeyValueRow {
             value_wrap = value_wrap.opacity(0.55);
         }
 
-        div()
+        let mut row = div()
             .id(self.id)
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(toggle)
+            .gap(px(8.0));
+        if let Some(leading) = self.leading_element {
+            row = row.child(leading);
+        }
+        row.child(toggle)
             .child(key_wrap)
             .child(value_wrap)
             .child(remove)

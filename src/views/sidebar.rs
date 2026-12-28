@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, Focusable, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, Focusable, MouseButton,
+    MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::components::icons::{IconName, icon};
@@ -35,7 +35,7 @@ pub enum SidebarContextTarget {
         name: String,
     },
     Request {
-        collection_id: String,
+        collection_id: Option<String>,
         request_id: String,
         name: String,
     },
@@ -48,8 +48,10 @@ pub enum SidebarContextTarget {
 pub enum SidebarEvent {
     OpenCollectionOverview(String),
     OpenSavedRequest {
-        collection_id: String,
+        collection_id: Option<String>,
         request: SavedRequest,
+        pin: bool,
+        focus_url: bool,
     },
     SelectHistoryEntry(String),
     PromptImportCollection,
@@ -69,7 +71,7 @@ pub enum SidebarEvent {
     },
     MovedRequestsToCollection {
         request_ids: Vec<String>,
-        new_collection_id: String,
+        new_collection_id: Option<String>,
     },
     OpenContextMenu {
         position: Point<Pixels>,
@@ -127,13 +129,22 @@ fn collect_matching_requests_in_nodes(
     }
 }
 
-fn matching_requests(collections: &[Collection], query_lower: &str) -> Vec<(String, SavedRequest)> {
+fn matching_requests(
+    collections: &[Collection],
+    root_requests: &[SavedRequest],
+    query_lower: &str,
+) -> Vec<(Option<String>, SavedRequest)> {
     let mut out = Vec::new();
+    for req in root_requests {
+        if query_lower.is_empty() || req.name.to_lowercase().contains(query_lower) {
+            out.push((None, req.clone()));
+        }
+    }
     for col in collections {
         let mut items = Vec::new();
         collect_matching_requests_in_nodes(&col.items, query_lower, &mut items);
         for req in items {
-            out.push((col.id.clone(), req));
+            out.push((Some(col.id.clone()), req));
         }
     }
     out
@@ -149,7 +160,7 @@ fn matching_history_ids(entries: &[HistorySummary], query_lower: &str) -> Vec<St
 
 #[derive(Clone)]
 struct DraggedTreeNode {
-    collection_id: String,
+    collection_id: Option<String>,
     node_id: String,
     label: SharedString,
     method: Option<HttpMethod>,
@@ -191,8 +202,48 @@ impl Render for DraggedTreeNode {
     }
 }
 
-struct RenameTarget {
+#[derive(Clone)]
+struct DraggedCollection {
     collection_id: String,
+    name: SharedString,
+    position: Point<Pixels>,
+}
+
+impl DraggedCollection {
+    fn positioned(mut self, position: Point<Pixels>) -> Self {
+        self.position = position;
+        self
+    }
+}
+
+impl Render for DraggedCollection {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pl(self.position.x + px(8.0))
+            .pt(self.position.y + px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::accent_postman())
+                    .shadow_md()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(self.name.clone()),
+            )
+    }
+}
+
+struct RenameTarget {
+    collection_id: Option<String>,
     node_id: Option<String>,
     input: Entity<TextInputView>,
     _sub: Subscription,
@@ -207,6 +258,7 @@ pub struct SidebarView {
     search_query: String,
     search_selected_index: usize,
     collapsed_ids: HashSet<String>,
+    clear_history_hovered: bool,
     renaming: Option<RenameTarget>,
     _subscriptions: Vec<Subscription>,
 }
@@ -244,6 +296,7 @@ impl SidebarView {
             TextInputEvent::NavigatePrev => {
                 this.step_search_selection(-1, cx);
             }
+            _ => {}
         });
         Self {
             collections_state,
@@ -254,6 +307,7 @@ impl SidebarView {
             search_query: String::new(),
             search_selected_index: 0,
             collapsed_ids: HashSet::new(),
+            clear_history_hovered: false,
             renaming: None,
             _subscriptions: vec![col_obs, hist_obs, req_obs, search_obs, search_sub],
         }
@@ -263,7 +317,8 @@ impl SidebarView {
         let query_lower = self.search_query.trim().to_lowercase();
         let count = match self.section {
             SidebarSection::Collections => {
-                matching_requests(self.collections_state.read(cx).collections(), &query_lower).len()
+                let cols = self.collections_state.read(cx);
+                matching_requests(cols.collections(), cols.root_requests(), &query_lower).len()
             }
             SidebarSection::History => {
                 matching_history_ids(self.history_state.read(cx).entries(), &query_lower).len()
@@ -287,12 +342,14 @@ impl SidebarView {
         let query_lower = self.search_query.trim().to_lowercase();
         match self.section {
             SidebarSection::Collections => {
-                let matches =
-                    matching_requests(self.collections_state.read(cx).collections(), &query_lower);
+                let matches = {
+                    let cols = self.collections_state.read(cx);
+                    matching_requests(cols.collections(), cols.root_requests(), &query_lower)
+                };
                 if !matches.is_empty() {
                     let idx = self.search_selected_index.min(matches.len() - 1);
                     let (col_id, saved) = matches[idx].clone();
-                    self.open_request(col_id, saved, cx);
+                    self.open_request(col_id, saved, false, true, cx);
                 }
             }
             SidebarSection::History => {
@@ -356,16 +413,66 @@ impl SidebarView {
         self.renaming.is_some()
     }
 
-    fn toggle_collapse(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn toggle_collapse(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.collapsed_ids.remove(&id) {
             self.collapsed_ids.insert(id);
         }
         cx.notify();
     }
 
+    pub fn has_folders(&self, collection_id: &str, cx: &App) -> bool {
+        self.collections_state
+            .read(cx)
+            .collection(collection_id)
+            .is_some_and(|c| !c.collect_folder_ids().is_empty())
+    }
+
+    pub fn has_any_expanded_folder(&self, collection_id: &str, cx: &App) -> bool {
+        self.collections_state
+            .read(cx)
+            .collection(collection_id)
+            .is_some_and(|c| {
+                c.collect_folder_ids()
+                    .iter()
+                    .any(|id| !self.collapsed_ids.contains(id))
+            })
+    }
+
+    pub fn set_all_folders_collapsed(
+        &mut self,
+        collection_id: &str,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder_ids) = self
+            .collections_state
+            .read(cx)
+            .collection(collection_id)
+            .map(|c| c.collect_folder_ids())
+        else {
+            return;
+        };
+        if collapsed {
+            for id in folder_ids {
+                self.collapsed_ids.insert(id);
+            }
+        } else {
+            self.collapsed_ids.remove(collection_id);
+            for id in folder_ids {
+                self.collapsed_ids.remove(&id);
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn is_collapsed(&self, id: &str) -> bool {
+        self.collapsed_ids.contains(id)
+    }
+
     pub fn start_rename_target(
         &mut self,
-        collection_id: String,
+        collection_id: Option<String>,
         node_id: Option<String>,
         current_name: String,
         window: &mut Window,
@@ -402,7 +509,7 @@ impl SidebarView {
                 req.request_name().to_string(),
             )
         };
-        if let (Some(col_id), Some(req_id)) = (col_id, req_id) {
+        if let Some(req_id) = req_id {
             self.start_rename_target(col_id, Some(req_id), name, window, cx);
         }
     }
@@ -413,24 +520,24 @@ impl SidebarView {
         };
         let trimmed = new_name.trim().to_string();
         if !trimmed.is_empty() {
-            match target.node_id {
-                None => {
+            match (target.collection_id, target.node_id) {
+                (Some(col_id), None) => {
                     self.collections_state.update(cx, |cols, cx| {
-                        cols.rename_collection(&target.collection_id, trimmed.clone(), cx);
+                        cols.rename_collection(&col_id, trimmed.clone(), cx);
                     });
                     cx.emit(SidebarEvent::RenamedCollection {
-                        collection_id: target.collection_id,
+                        collection_id: col_id,
                         new_name: trimmed,
                     });
                 }
-                Some(node_id) => {
+                (Some(col_id), Some(node_id)) => {
                     let active_req = self
                         .request_state
                         .read(cx)
                         .active_request_id()
                         .map(ToOwned::to_owned);
                     self.collections_state.update(cx, |cols, cx| {
-                        cols.rename_node(&target.collection_id, &node_id, trimmed.clone(), cx);
+                        cols.rename_node(&col_id, &node_id, trimmed.clone(), cx);
                     });
                     if active_req.as_deref() == Some(node_id.as_str()) {
                         self.request_state.update(cx, |req, cx| {
@@ -442,6 +549,26 @@ impl SidebarView {
                         new_name: trimmed,
                     });
                 }
+                (None, Some(node_id)) => {
+                    let active_req = self
+                        .request_state
+                        .read(cx)
+                        .active_request_id()
+                        .map(ToOwned::to_owned);
+                    self.collections_state.update(cx, |cols, cx| {
+                        cols.rename_root_request(&node_id, trimmed.clone(), cx);
+                    });
+                    if active_req.as_deref() == Some(node_id.as_str()) {
+                        self.request_state.update(cx, |req, cx| {
+                            req.sync_active_request_name(trimmed.clone(), cx);
+                        });
+                    }
+                    cx.emit(SidebarEvent::RenamedRequest {
+                        request_id: node_id,
+                        new_name: trimmed,
+                    });
+                }
+                (None, None) => {}
             }
         }
         cx.notify();
@@ -453,16 +580,25 @@ impl SidebarView {
         }
     }
 
-    fn is_renaming(&self, collection_id: &str, node_id: Option<&str>) -> bool {
-        self.renaming
-            .as_ref()
-            .is_some_and(|t| t.collection_id == collection_id && t.node_id.as_deref() == node_id)
+    fn is_renaming(&self, collection_id: Option<&str>, node_id: Option<&str>) -> bool {
+        self.renaming.as_ref().is_some_and(|t| {
+            t.collection_id.as_deref() == collection_id && t.node_id.as_deref() == node_id
+        })
     }
 
-    fn open_request(&mut self, collection_id: String, saved: SavedRequest, cx: &mut Context<Self>) {
+    fn open_request(
+        &mut self,
+        collection_id: Option<String>,
+        saved: SavedRequest,
+        pin: bool,
+        focus_url: bool,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(SidebarEvent::OpenSavedRequest {
             collection_id,
             request: saved,
+            pin,
+            focus_url,
         });
     }
 
@@ -487,7 +623,7 @@ impl SidebarView {
         });
         if let Some(folder_id) = created {
             self.start_rename_target(
-                collection_id,
+                Some(collection_id),
                 Some(folder_id),
                 "New Folder".to_string(),
                 window,
@@ -515,21 +651,22 @@ impl SidebarView {
             )
         });
         if let Some(saved) = created {
-            self.open_request(collection_id, saved, cx);
+            self.open_request(Some(collection_id), saved, false, false, cx);
         }
     }
 
     pub fn duplicate_and_open_request(
         &mut self,
-        collection_id: String,
+        collection_id: Option<String>,
         request_id: String,
         cx: &mut Context<Self>,
     ) {
-        let copy = self.collections_state.update(cx, |cols, cx| {
-            cols.duplicate_request(&collection_id, &request_id, cx)
+        let copy = self.collections_state.update(cx, |cols, cx| match &collection_id {
+            Some(cid) => cols.duplicate_request(cid, &request_id, cx),
+            None => cols.duplicate_root_request(&request_id, cx),
         });
         if let Some(saved) = copy {
-            self.open_request(collection_id, saved, cx);
+            self.open_request(collection_id, saved, false, false, cx);
         }
     }
 
@@ -557,19 +694,28 @@ impl SidebarView {
         cx.emit(SidebarEvent::DeletedCollection { collection_id });
     }
 
-    pub fn delete_node_item(&mut self, collection_id: String, node_id: String, cx: &mut Context<Self>) {
+    pub fn delete_node_item(
+        &mut self,
+        collection_id: Option<String>,
+        node_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let active_req = self
             .request_state
             .read(cx)
             .active_request_id()
             .map(ToOwned::to_owned);
-        let should_clear = active_req.is_some_and(|req_id| {
-            self.collections_state
-                .read(cx)
-                .node_contains_request(&collection_id, &node_id, &req_id)
-        });
-        self.collections_state.update(cx, |cols, cx| {
-            cols.delete_node(&collection_id, &node_id, cx);
+        let should_clear = match &collection_id {
+            Some(cid) => active_req.as_deref().is_some_and(|req_id| {
+                self.collections_state
+                    .read(cx)
+                    .node_contains_request(cid, &node_id, req_id)
+            }),
+            None => active_req.as_deref() == Some(node_id.as_str()),
+        };
+        self.collections_state.update(cx, |cols, cx| match &collection_id {
+            Some(cid) => cols.delete_node(cid, &node_id, cx),
+            None => cols.delete_root_request(&node_id, cx),
         });
         if should_clear {
             self.request_state
@@ -585,6 +731,7 @@ impl SidebarView {
             return div().into_any_element();
         };
         div()
+            .id(SharedString::from(format!("{prefix}-wrap")))
             .flex()
             .flex_row()
             .items_center()
@@ -592,6 +739,7 @@ impl SidebarView {
             .flex_1()
             .min_w_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
             .child(div().flex_1().min_w_0().child(target.input.clone()))
             .child(
                 div()
@@ -643,13 +791,18 @@ impl SidebarView {
         let is_collapsed = query_lower.is_empty() && self.collapsed_ids.contains(&col.id);
         let col_toggle = col.id.clone();
         let col_overview = col.id.clone();
-        let col_ren = col.id.clone();
-        let col_name_ren = col.name.clone();
         let col_ctx_id = col.id.clone();
         let col_ctx_name = col.name.clone();
         let col_drop = col.id.clone();
+        let col_drop_col = col.id.clone();
+        let col_drop_col_after = col.id.clone();
+        let col_drag = DraggedCollection {
+            collection_id: col.id.clone(),
+            name: col.name.clone().into(),
+            position: Point::default(),
+        };
 
-        let row_body = if self.is_renaming(&col.id, None) {
+        let row_body = if self.is_renaming(Some(&col.id), None) {
             self.render_inline_rename(&format!("ren-col-{}", col.id), cx)
         } else {
             div()
@@ -669,7 +822,8 @@ impl SidebarView {
                         .h(px(16.0))
                         .rounded(px(3.0))
                         .hover(|s| s.bg(theme::bg_input()))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.toggle_collapse(col_toggle.clone(), cx);
                         }))
@@ -707,53 +861,74 @@ impl SidebarView {
                 .rounded(px(4.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::bg_elevated()))
+                .on_drag(col_drag, |info: &DraggedCollection, pos, _, cx| {
+                    cx.new(|_| info.clone().positioned(pos))
+                })
+                .drag_over::<DraggedCollection>(|style, _, _, _| {
+                    style.border_t_2().border_color(theme::accent_postman())
+                })
+                .on_drop(cx.listener(move |this, dragged: &DraggedCollection, _, cx| {
+                    if dragged.collection_id != col_drop_col {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.reorder_collection(&dragged.collection_id, &col_drop_col, false, cx);
+                        });
+                    }
+                }))
                 .drag_over::<DraggedTreeNode>(|style, _, _, _| {
                     style.bg(theme::bg_elevated()).border_b_2().border_color(theme::accent_postman())
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedTreeNode, _, cx| {
-                    if dragged.collection_id == col_drop {
-                        this.collections_state.update(cx, |cols, cx| {
-                            cols.move_node_to_root(&col_drop, &dragged.node_id, cx);
-                        });
-                    } else {
-                        let moved_ids = this.collections_state.update(cx, |cols, cx| {
-                            cols.move_node_between_collections_to_root(
-                                &dragged.collection_id,
-                                &dragged.node_id,
-                                &col_drop,
-                                cx,
-                            )
-                        });
-                        if !moved_ids.is_empty() {
-                            this.collapsed_ids.remove(&col_drop);
-                            cx.emit(SidebarEvent::MovedRequestsToCollection {
-                                request_ids: moved_ids,
-                                new_collection_id: col_drop.clone(),
+                    match &dragged.collection_id {
+                        Some(src_col) if src_col == &col_drop => {
+                            this.collections_state.update(cx, |cols, cx| {
+                                cols.move_node_to_root(&col_drop, &dragged.node_id, cx);
                             });
-                            cx.notify();
+                        }
+                        Some(src_col) => {
+                            let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_node_between_collections_to_root(
+                                    src_col,
+                                    &dragged.node_id,
+                                    &col_drop,
+                                    cx,
+                                )
+                            });
+                            if !moved_ids.is_empty() {
+                                this.collapsed_ids.remove(&col_drop);
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: moved_ids,
+                                    new_collection_id: Some(col_drop.clone()),
+                                });
+                                cx.notify();
+                            }
+                        }
+                        None => {
+                            let moved = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_root_request_to_collection(
+                                    &dragged.node_id,
+                                    &col_drop,
+                                    None,
+                                    None,
+                                    cx,
+                                )
+                            });
+                            if moved {
+                                this.collapsed_ids.remove(&col_drop);
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: vec![dragged.node_id.clone()],
+                                    new_collection_id: Some(col_drop.clone()),
+                                });
+                                cx.notify();
+                            }
                         }
                     }
                 }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        if this.is_renaming(&col_overview, None) {
-                            return;
-                        }
-                        if event.click_count >= 2 {
-                            this.start_rename_target(
-                                col_ren.clone(),
-                                None,
-                                col_name_ren.clone(),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.toggle_collapse(col_overview.clone(), cx);
-                            cx.emit(SidebarEvent::OpenCollectionOverview(col_overview.clone()));
-                        }
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_renaming(Some(&col_overview), None) {
+                        return;
+                    }
+                    cx.emit(SidebarEvent::OpenCollectionOverview(col_overview.clone()));
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |_, event: &MouseDownEvent, _, cx| {
@@ -783,7 +958,87 @@ impl SidebarView {
                     ));
                 }
             }
+            let col_end_drop = col.id.clone();
+            block = block.child(
+                div()
+                    .id(SharedString::from(format!("col-end-drop-{}", col.id)))
+                    .h(px(6.0))
+                    .w_full()
+                    .rounded(px(2.0))
+                    .drag_over::<DraggedTreeNode>(|style, _, _, _| {
+                        style.bg(theme::accent_postman())
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTreeNode, _, cx| {
+                        match &dragged.collection_id {
+                            Some(src_col) if src_col == &col_end_drop => {
+                                this.collections_state.update(cx, |cols, cx| {
+                                    cols.move_node_to_root(&col_end_drop, &dragged.node_id, cx);
+                                });
+                            }
+                            Some(src_col) => {
+                                let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                                    cols.move_node_between_collections_to_root(
+                                        src_col,
+                                        &dragged.node_id,
+                                        &col_end_drop,
+                                        cx,
+                                    )
+                                });
+                                if !moved_ids.is_empty() {
+                                    this.collapsed_ids.remove(&col_end_drop);
+                                    cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                        request_ids: moved_ids,
+                                        new_collection_id: Some(col_end_drop.clone()),
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                            None => {
+                                let moved = this.collections_state.update(cx, |cols, cx| {
+                                    cols.move_root_request_to_collection(
+                                        &dragged.node_id,
+                                        &col_end_drop,
+                                        None,
+                                        None,
+                                        cx,
+                                    )
+                                });
+                                if moved {
+                                    this.collapsed_ids.remove(&col_end_drop);
+                                    cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                        request_ids: vec![dragged.node_id.clone()],
+                                        new_collection_id: Some(col_end_drop.clone()),
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    })),
+            );
         }
+
+        block = block.child(
+            div()
+                .id(SharedString::from(format!("col-after-drop-{}", col.id)))
+                .h(px(4.0))
+                .w_full()
+                .rounded(px(2.0))
+                .drag_over::<DraggedCollection>(|style, _, _, _| {
+                    style.bg(theme::accent_postman())
+                })
+                .on_drop(cx.listener(move |this, dragged: &DraggedCollection, _, cx| {
+                    if dragged.collection_id != col_drop_col_after {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.reorder_collection(
+                                &dragged.collection_id,
+                                &col_drop_col_after,
+                                true,
+                                cx,
+                            );
+                        });
+                    }
+                })),
+        );
 
         block.into_any_element()
     }
@@ -806,9 +1061,13 @@ impl SidebarView {
                 search_selected_req_id,
                 cx,
             ),
-            CollectionNode::Request(req) => {
-                self.render_request(collection_id, req, depth, search_selected_req_id, cx)
-            }
+            CollectionNode::Request(req) => self.render_request(
+                Some(collection_id),
+                req,
+                depth,
+                search_selected_req_id,
+                cx,
+            ),
         }
     }
 
@@ -826,21 +1085,22 @@ impl SidebarView {
         let toggle_id = folder.id.clone();
         let col_ren = collection_id.to_string();
         let id_ren = folder.id.clone();
-        let name_ren = folder.name.clone();
         let col_ctx = collection_id.to_string();
         let id_ctx = folder.id.clone();
         let name_ctx = folder.name.clone();
         let col_drop = collection_id.to_string();
         let id_drop = folder.id.clone();
+        let col_drop_after = collection_id.to_string();
+        let id_drop_after = folder.id.clone();
         let drag_data = DraggedTreeNode {
-            collection_id: collection_id.to_string(),
+            collection_id: Some(collection_id.to_string()),
             node_id: folder.id.clone(),
             label: folder.name.clone().into(),
             method: None,
             position: Point::default(),
         };
 
-        let content = if self.is_renaming(collection_id, Some(&folder.id)) {
+        let content = if self.is_renaming(Some(collection_id), Some(&folder.id)) {
             self.render_inline_rename(&format!("ren-fld-{}", folder.id), cx)
         } else {
             div()
@@ -902,51 +1162,67 @@ impl SidebarView {
                         .border_color(theme::accent_postman())
                 })
                 .on_drop(cx.listener(move |this, dragged: &DraggedTreeNode, _, cx| {
-                    if dragged.collection_id == col_drop && dragged.node_id != id_drop {
-                        this.collapsed_ids.remove(&id_drop);
-                        this.collections_state.update(cx, |cols, cx| {
-                            cols.move_node_into_folder(&col_drop, &dragged.node_id, &id_drop, cx);
-                        });
-                    } else if dragged.collection_id != col_drop {
-                        let moved_ids = this.collections_state.update(cx, |cols, cx| {
-                            cols.move_node_between_collections_into_folder(
-                                &dragged.collection_id,
-                                &dragged.node_id,
-                                &col_drop,
-                                &id_drop,
-                                cx,
-                            )
-                        });
-                        if !moved_ids.is_empty() {
-                            this.collapsed_ids.remove(&col_drop);
+                    match &dragged.collection_id {
+                        Some(src_col) if src_col == &col_drop && dragged.node_id != id_drop => {
                             this.collapsed_ids.remove(&id_drop);
-                            cx.emit(SidebarEvent::MovedRequestsToCollection {
-                                request_ids: moved_ids,
-                                new_collection_id: col_drop.clone(),
+                            this.collections_state.update(cx, |cols, cx| {
+                                cols.move_node_into_folder(
+                                    &col_drop,
+                                    &dragged.node_id,
+                                    &id_drop,
+                                    cx,
+                                );
                             });
-                            cx.notify();
                         }
+                        Some(src_col) if src_col != &col_drop => {
+                            let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_node_between_collections_into_folder(
+                                    src_col,
+                                    &dragged.node_id,
+                                    &col_drop,
+                                    &id_drop,
+                                    cx,
+                                )
+                            });
+                            if !moved_ids.is_empty() {
+                                this.collapsed_ids.remove(&col_drop);
+                                this.collapsed_ids.remove(&id_drop);
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: moved_ids,
+                                    new_collection_id: Some(col_drop.clone()),
+                                });
+                                cx.notify();
+                            }
+                        }
+                        None => {
+                            let moved = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_root_request_to_collection(
+                                    &dragged.node_id,
+                                    &col_drop,
+                                    Some(&id_drop),
+                                    None,
+                                    cx,
+                                )
+                            });
+                            if moved {
+                                this.collapsed_ids.remove(&col_drop);
+                                this.collapsed_ids.remove(&id_drop);
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: vec![dragged.node_id.clone()],
+                                    new_collection_id: Some(col_drop.clone()),
+                                });
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
                     }
                 }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        if this.is_renaming(&col_ren, Some(&id_ren)) {
-                            return;
-                        }
-                        if event.click_count >= 2 {
-                            this.start_rename_target(
-                                col_ren.clone(),
-                                Some(id_ren.clone()),
-                                name_ren.clone(),
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.toggle_collapse(toggle_id.clone(), cx);
-                        }
-                    }),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.is_renaming(Some(&col_ren), Some(&id_ren)) {
+                        return;
+                    }
+                    this.toggle_collapse(toggle_id.clone(), cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |_, event: &MouseDownEvent, _, cx| {
@@ -979,12 +1255,76 @@ impl SidebarView {
             }
         }
 
+        block = block.child(
+            div()
+                .id(SharedString::from(format!("fld-after-{}", folder.id)))
+                .ml(px(pad_left))
+                .h(px(6.0))
+                .rounded(px(2.0))
+                .drag_over::<DraggedTreeNode>(|style, _, _, _| {
+                    style.bg(theme::accent_postman())
+                })
+                .on_drop(cx.listener(move |this, dragged: &DraggedTreeNode, _, cx| {
+                    match &dragged.collection_id {
+                        Some(src_col)
+                            if src_col == &col_drop_after && dragged.node_id != id_drop_after =>
+                        {
+                            this.collections_state.update(cx, |cols, cx| {
+                                cols.reorder_node_after(
+                                    &col_drop_after,
+                                    &dragged.node_id,
+                                    &id_drop_after,
+                                    cx,
+                                );
+                            });
+                        }
+                        Some(src_col) if src_col != &col_drop_after => {
+                            let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_node_between_collections_after(
+                                    src_col,
+                                    &dragged.node_id,
+                                    &col_drop_after,
+                                    &id_drop_after,
+                                    cx,
+                                )
+                            });
+                            if !moved_ids.is_empty() {
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: moved_ids,
+                                    new_collection_id: Some(col_drop_after.clone()),
+                                });
+                                cx.notify();
+                            }
+                        }
+                        None => {
+                            let moved = this.collections_state.update(cx, |cols, cx| {
+                                cols.move_root_request_to_collection(
+                                    &dragged.node_id,
+                                    &col_drop_after,
+                                    None,
+                                    None,
+                                    cx,
+                                )
+                            });
+                            if moved {
+                                cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                    request_ids: vec![dragged.node_id.clone()],
+                                    new_collection_id: Some(col_drop_after.clone()),
+                                });
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                })),
+        );
+
         block.into_any_element()
     }
 
     fn render_request(
         &self,
-        collection_id: &str,
+        collection_id: Option<&str>,
         req: &SavedRequest,
         depth: usize,
         search_selected_req_id: Option<&str>,
@@ -994,18 +1334,17 @@ impl SidebarView {
         let is_active = active_req_id == Some(req.id.as_str());
         let is_search_match = search_selected_req_id == Some(req.id.as_str());
         let pad_left = 10.0 + (depth as f32 * 14.0);
-        let col_open = collection_id.to_string();
+        let col_open = collection_id.map(ToOwned::to_owned);
         let req_open = req.clone();
-        let col_ren = collection_id.to_string();
+        let col_ren = collection_id.map(ToOwned::to_owned);
         let id_ren = req.id.clone();
-        let name_ren = req.name.clone();
-        let col_ctx = collection_id.to_string();
+        let col_ctx = collection_id.map(ToOwned::to_owned);
         let id_ctx = req.id.clone();
         let name_ctx = req.name.clone();
-        let col_drop = collection_id.to_string();
+        let col_drop = collection_id.map(ToOwned::to_owned);
         let id_drop = req.id.clone();
         let drag_data = DraggedTreeNode {
-            collection_id: collection_id.to_string(),
+            collection_id: collection_id.map(ToOwned::to_owned),
             node_id: req.id.clone(),
             label: req.name.clone().into(),
             method: Some(req.request.method),
@@ -1084,48 +1423,85 @@ impl SidebarView {
                 style.border_t_2().border_color(theme::accent_postman())
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedTreeNode, _, cx| {
-                if dragged.collection_id == col_drop && dragged.node_id != id_drop {
-                    this.collections_state.update(cx, |cols, cx| {
-                        cols.reorder_node_before(&col_drop, &dragged.node_id, &id_drop, cx);
-                    });
-                } else if dragged.collection_id != col_drop {
-                    let moved_ids = this.collections_state.update(cx, |cols, cx| {
-                        cols.move_node_between_collections_before(
-                            &dragged.collection_id,
-                            &dragged.node_id,
-                            &col_drop,
-                            &id_drop,
-                            cx,
-                        )
-                    });
-                    if !moved_ids.is_empty() {
-                        cx.emit(SidebarEvent::MovedRequestsToCollection {
-                            request_ids: moved_ids,
-                            new_collection_id: col_drop.clone(),
+                match (&dragged.collection_id, &col_drop) {
+                    (Some(src_col), Some(dst_col))
+                        if src_col == dst_col && dragged.node_id != id_drop =>
+                    {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.reorder_node_before(dst_col, &dragged.node_id, &id_drop, cx);
                         });
-                        cx.notify();
                     }
+                    (Some(src_col), Some(dst_col)) if src_col != dst_col => {
+                        let moved_ids = this.collections_state.update(cx, |cols, cx| {
+                            cols.move_node_between_collections_before(
+                                src_col,
+                                &dragged.node_id,
+                                dst_col,
+                                &id_drop,
+                                cx,
+                            )
+                        });
+                        if !moved_ids.is_empty() {
+                            cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                request_ids: moved_ids,
+                                new_collection_id: Some(dst_col.clone()),
+                            });
+                            cx.notify();
+                        }
+                    }
+                    (None, Some(dst_col)) => {
+                        let moved = this.collections_state.update(cx, |cols, cx| {
+                            cols.move_root_request_to_collection(
+                                &dragged.node_id,
+                                dst_col,
+                                None,
+                                Some(&id_drop),
+                                cx,
+                            )
+                        });
+                        if moved {
+                            cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                request_ids: vec![dragged.node_id.clone()],
+                                new_collection_id: Some(dst_col.clone()),
+                            });
+                            cx.notify();
+                        }
+                    }
+                    (None, None) if dragged.node_id != id_drop => {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.reorder_root_request_before(&dragged.node_id, &id_drop, cx);
+                        });
+                    }
+                    (Some(src_col), None) => {
+                        let moved = this.collections_state.update(cx, |cols, cx| {
+                            cols.move_collection_request_to_root_list(
+                                src_col,
+                                &dragged.node_id,
+                                Some(&id_drop),
+                                cx,
+                            )
+                        });
+                        if moved {
+                            cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                request_ids: vec![dragged.node_id.clone()],
+                                new_collection_id: None,
+                            });
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if this.is_renaming(&col_ren, Some(&id_ren)) {
-                        return;
-                    }
-                    if event.click_count >= 2 {
-                        this.start_rename_target(
-                            col_ren.clone(),
-                            Some(id_ren.clone()),
-                            name_ren.clone(),
-                            window,
-                            cx,
-                        );
-                    } else {
-                        this.open_request(col_open.clone(), req_open.clone(), cx);
-                    }
-                }),
-            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if this.is_renaming(col_ren.as_deref(), Some(&id_ren)) {
+                    return;
+                }
+                let pin = matches!(
+                    event,
+                    ClickEvent::Mouse(m) if m.down.click_count >= 2 || m.up.click_count >= 2
+                );
+                this.open_request(col_open.clone(), req_open.clone(), pin, false, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |_, event: &MouseDownEvent, _, cx| {
@@ -1201,12 +1577,14 @@ impl Render for SidebarView {
 
         let (header, list) = match self.section {
             SidebarSection::Collections => {
-                let collections = self.collections_state.read(cx).collections().to_vec();
-                let error = self
-                    .collections_state
-                    .read(cx)
-                    .error()
-                    .map(ToOwned::to_owned);
+                let (collections, root_requests, error) = {
+                    let state = self.collections_state.read(cx);
+                    (
+                        state.collections().to_vec(),
+                        state.root_requests().to_vec(),
+                        state.error().map(ToOwned::to_owned),
+                    )
+                };
 
                 let header = div()
                     .flex()
@@ -1222,6 +1600,7 @@ impl Render for SidebarView {
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(theme::text_muted())
+                            .whitespace_nowrap()
                             .child("COLLECTIONS"),
                     )
                     .child(
@@ -1230,12 +1609,14 @@ impl Render for SidebarView {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
+                            .flex_shrink_0()
                             .child(
                                 div()
                                     .id("sidebar-import-collection")
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .gap(px(4.0))
                                     .px(px(8.0))
                                     .py(px(4.0))
@@ -1245,15 +1626,12 @@ impl Render for SidebarView {
                                     .bg(theme::bg_elevated())
                                     .border_1()
                                     .border_color(theme::border_default())
-                                    .text_color(theme::text_muted())
-                                    .hover(|s| {
-                                        s.border_color(theme::accent_primary())
-                                            .text_color(theme::text_primary())
-                                    })
+                                    .text_color(theme::text_primary())
+                                    .hover(|s| s.border_color(theme::accent_primary()))
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         cx.emit(SidebarEvent::PromptImportCollection);
                                     }))
-                                    .child(icon(IconName::Upload, 11.0, theme::text_muted()))
+                                    .child(icon(IconName::Upload, 11.0, theme::accent_primary()))
                                     .child("Import"),
                             )
                             .child(
@@ -1262,6 +1640,7 @@ impl Render for SidebarView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .gap(px(4.0))
                                     .px(px(8.0))
                                     .py(px(4.0))
@@ -1278,7 +1657,7 @@ impl Render for SidebarView {
                                             cols.create_collection("New Collection".to_string(), cx)
                                         });
                                         this.start_rename_target(
-                                            col_id,
+                                            Some(col_id),
                                             None,
                                             "New Collection".to_string(),
                                             window,
@@ -1304,12 +1683,34 @@ impl Render for SidebarView {
                 if let Some(err) = error {
                     list = list.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(6.0))
                             .p(px(8.0))
                             .rounded(px(4.0))
                             .bg(theme::danger_bg())
                             .text_xs()
                             .text_color(theme::text_primary())
-                            .child(err),
+                            .child(div().flex_1().min_w_0().child(err))
+                            .child(
+                                div()
+                                    .id("sidebar-dismiss-col-error")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.collections_state.update(cx, |c, cx| c.clear_error(cx));
+                                    }))
+                                    .child(icon(IconName::Close, 11.0, theme::text_muted())),
+                            ),
                     );
                 }
 
@@ -1317,8 +1718,14 @@ impl Render for SidebarView {
                     .into_iter()
                     .filter(|col| collection_matches_query(col, &query_lower))
                     .collect();
+                let filtered_root: Vec<SavedRequest> = root_requests
+                    .into_iter()
+                    .filter(|req| {
+                        query_lower.is_empty() || req.name.to_lowercase().contains(&query_lower)
+                    })
+                    .collect();
 
-                if filtered.is_empty() {
+                if filtered.is_empty() && filtered_root.is_empty() {
                     let empty_msg = if query_lower.is_empty() {
                         "No collections yet. Click + New or press Ctrl+S to save a request."
                     } else {
@@ -1333,7 +1740,7 @@ impl Render for SidebarView {
                     );
                 } else {
                     let search_selected_req_id = if search_active {
-                        let matches = matching_requests(&filtered, &query_lower);
+                        let matches = matching_requests(&filtered, &filtered_root, &query_lower);
                         if matches.is_empty() {
                             None
                         } else {
@@ -1343,6 +1750,15 @@ impl Render for SidebarView {
                     } else {
                         None
                     };
+                    for req in &filtered_root {
+                        list = list.child(self.render_request(
+                            None,
+                            req,
+                            0,
+                            search_selected_req_id.as_deref(),
+                            cx,
+                        ));
+                    }
                     for col in &filtered {
                         list = list.child(self.render_collection(
                             col,
@@ -1352,6 +1768,36 @@ impl Render for SidebarView {
                         ));
                     }
                 }
+                list = list.child(
+                    div()
+                        .id("sidebar-root-requests-drop")
+                        .min_h(px(16.0))
+                        .flex_1()
+                        .w_full()
+                        .rounded(px(4.0))
+                        .drag_over::<DraggedTreeNode>(|style, _, _, _| {
+                            style.border_t_2().border_color(theme::accent_postman())
+                        })
+                        .on_drop(cx.listener(|this, dragged: &DraggedTreeNode, _, cx| {
+                            if let Some(src_col) = &dragged.collection_id {
+                                let moved = this.collections_state.update(cx, |cols, cx| {
+                                    cols.move_collection_request_to_root_list(
+                                        src_col,
+                                        &dragged.node_id,
+                                        None,
+                                        cx,
+                                    )
+                                });
+                                if moved {
+                                    cx.emit(SidebarEvent::MovedRequestsToCollection {
+                                        request_ids: vec![dragged.node_id.clone()],
+                                        new_collection_id: None,
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                        })),
+                );
                 (header, list)
             }
             SidebarSection::History => {
@@ -1395,12 +1841,24 @@ impl Render for SidebarView {
                             .bg(theme::bg_elevated())
                             .border_1()
                             .border_color(theme::border_default())
-                            .text_color(theme::text_muted())
+                            .text_color(theme::text_primary())
                             .hover(|s| s.border_color(theme::danger()).text_color(theme::danger()))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.clear_history_hovered = *hovered;
+                                cx.notify();
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.history_state.update(cx, |h, cx| h.clear_all(cx));
                             }))
-                            .child(icon(IconName::Trash, 11.0, theme::text_muted()))
+                            .child(icon(
+                                IconName::Trash,
+                                11.0,
+                                if self.clear_history_hovered {
+                                    theme::danger()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
                             .child("Clear"),
                     );
 
@@ -1418,12 +1876,34 @@ impl Render for SidebarView {
                 if let Some(err) = error {
                     list = list.child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(6.0))
                             .p(px(8.0))
                             .rounded(px(4.0))
                             .bg(theme::danger_bg())
                             .text_xs()
                             .text_color(theme::text_primary())
-                            .child(err),
+                            .child(div().flex_1().min_w_0().child(err))
+                            .child(
+                                div()
+                                    .id("sidebar-dismiss-hist-error")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_elevated()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history_state.update(cx, |h, cx| h.clear_error(cx));
+                                    }))
+                                    .child(icon(IconName::Close, 11.0, theme::text_muted())),
+                            ),
                     );
                 }
 

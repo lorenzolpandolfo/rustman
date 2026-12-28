@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{Context, Entity};
@@ -11,8 +12,17 @@ use crate::services::storage::{self, StorageService};
 use crate::services::transfer;
 use crate::state::request::RequestState;
 
+const MAX_TREE_UNDO_HISTORY: usize = 50;
+
 pub struct CollectionsState {
     collections: Vec<Collection>,
+    root_requests: Vec<SavedRequest>,
+    undo_stack: Vec<(Vec<Collection>, Vec<SavedRequest>)>,
+    redo_stack: Vec<(Vec<Collection>, Vec<SavedRequest>)>,
+    persisting_ids: HashSet<String>,
+    dirty_persist_ids: HashSet<String>,
+    persisting_root: bool,
+    dirty_persist_root: bool,
     is_loading: bool,
     error: Option<String>,
 }
@@ -27,9 +37,112 @@ impl CollectionsState {
     pub fn new() -> Self {
         Self {
             collections: Vec::new(),
+            root_requests: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            persisting_ids: HashSet::new(),
+            dirty_persist_ids: HashSet::new(),
+            persisting_root: false,
+            dirty_persist_root: false,
             is_loading: false,
             error: None,
         }
+    }
+
+    pub fn clone_lookup_table(&self) -> std::collections::HashMap<String, Option<String>> {
+        let mut map = std::collections::HashMap::new();
+        for col in &self.collections {
+            for node in &col.items {
+                for rid in crate::models::collection::collect_request_ids(node) {
+                    map.insert(rid, Some(col.id.clone()));
+                }
+            }
+        }
+        for req in &self.root_requests {
+            map.insert(req.id.clone(), None);
+        }
+        map
+    }
+
+    fn snapshot_tree(&self) -> (Vec<Collection>, Vec<SavedRequest>) {
+        (self.collections.clone(), self.root_requests.clone())
+    }
+
+    fn record_tree_undo(&mut self, prev: (Vec<Collection>, Vec<SavedRequest>)) {
+        if self.undo_stack.len() >= MAX_TREE_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(prev);
+        self.redo_stack.clear();
+    }
+
+    fn push_tree_undo(&mut self) {
+        let snap = self.snapshot_tree();
+        self.record_tree_undo(snap);
+    }
+
+    fn persist_snapshot_diff(
+        &mut self,
+        previous: &(Vec<Collection>, Vec<SavedRequest>),
+        cx: &mut Context<Self>,
+    ) {
+        let (prev_cols, prev_roots) = previous;
+        let changed: Vec<Collection> = self
+            .collections
+            .iter()
+            .filter(|col| prev_cols.iter().find(|p| p.id == col.id) != Some(*col))
+            .cloned()
+            .collect();
+        for col in changed {
+            self.persist_collection(col, cx);
+        }
+        let deleted: Vec<String> = prev_cols
+            .iter()
+            .filter(|prev| !self.collections.iter().any(|c| c.id == prev.id))
+            .map(|prev| prev.id.clone())
+            .collect();
+        for id in deleted {
+            self.persist_delete_collection(id, cx);
+        }
+        if self.root_requests != *prev_roots {
+            self.persist_root_requests(cx);
+        }
+    }
+
+    pub fn undo_tree(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((prev_cols, prev_roots)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = (
+            std::mem::replace(&mut self.collections, prev_cols),
+            std::mem::replace(&mut self.root_requests, prev_roots),
+        );
+        self.redo_stack.push(current.clone());
+        self.persist_snapshot_diff(&current, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn redo_tree(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((next_cols, next_roots)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = (
+            std::mem::replace(&mut self.collections, next_cols),
+            std::mem::replace(&mut self.root_requests, next_roots),
+        );
+        self.undo_stack.push(current.clone());
+        self.persist_snapshot_diff(&current, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn root_requests(&self) -> &[SavedRequest] {
+        &self.root_requests
+    }
+
+    pub fn root_request(&self, request_id: &str) -> Option<&SavedRequest> {
+        self.root_requests.iter().find(|r| r.id == request_id)
     }
 
     pub fn collections(&self) -> &[Collection] {
@@ -215,6 +328,32 @@ impl CollectionsState {
         }
     }
 
+    pub fn reorder_collection_variable(
+        &mut self,
+        collection_id: &str,
+        source_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
+            return;
+        };
+        let Some(from) = collection.variables.iter().position(|v| v.id == source_id) else {
+            return;
+        };
+        let Some(to) = collection.variables.iter().position(|v| v.id == target_id) else {
+            return;
+        };
+        let var = collection.variables.remove(from);
+        collection.variables.insert(to, var);
+        let snapshot = collection.clone();
+        self.persist_collection(snapshot, cx);
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
         self.is_loading
@@ -222,6 +361,12 @@ impl CollectionsState {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    pub fn clear_error(&mut self, cx: &mut Context<Self>) {
+        if self.error.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn load(&mut self, cx: &mut Context<Self>) {
@@ -233,14 +378,19 @@ impl CollectionsState {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { storage.load_collections() })
+                .spawn(async move {
+                    let cols = storage.load_collections()?;
+                    let roots = storage.load_root_requests()?;
+                    Ok::<(Vec<Collection>, Vec<SavedRequest>), storage::StorageError>((cols, roots))
+                })
                 .await;
 
             this.update(cx, |state, cx| {
                 state.is_loading = false;
                 match result {
-                    Ok(collections) => {
+                    Ok((collections, root_requests)) => {
                         state.collections = collections;
+                        state.root_requests = root_requests;
                         state.error = None;
                     }
                     Err(err) => {
@@ -254,12 +404,192 @@ impl CollectionsState {
         .detach();
     }
 
-    fn persist_collection(&self, collection: Collection, cx: &mut Context<Self>) {
+    fn persist_root_requests(&mut self, cx: &mut Context<Self>) {
+        if self.persisting_root {
+            self.dirty_persist_root = true;
+            return;
+        }
+        self.persisting_root = true;
+        self.dirty_persist_root = false;
+        let snapshot = self.root_requests.clone();
         let storage = cx.global::<StorageService>().clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { storage.save_collection(&collection) })
+                .spawn(async move { storage.save_root_requests(&snapshot) })
+                .await;
+            this.update(cx, |state, cx| {
+                state.persisting_root = false;
+                match result {
+                    Ok(()) => state.error = None,
+                    Err(err) => state.error = Some(err.to_string()),
+                }
+                if state.dirty_persist_root {
+                    state.persist_root_requests(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn rename_root_request(
+        &mut self,
+        request_id: &str,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(req) = self.root_requests.iter_mut().find(|r| r.id == request_id)
+            && req.name != trimmed
+        {
+            req.name = trimmed.to_string();
+            self.persist_root_requests(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_root_request(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        let before = self.root_requests.len();
+        self.root_requests.retain(|r| r.id != request_id);
+        if self.root_requests.len() != before {
+            self.persist_root_requests(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn duplicate_root_request(
+        &mut self,
+        request_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<SavedRequest> {
+        let pos = self.root_requests.iter().position(|r| r.id == request_id)?;
+        let original = &self.root_requests[pos];
+        let copy = SavedRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("{} Copy", original.name),
+            request: original.request.clone(),
+        };
+        self.root_requests.insert(pos + 1, copy.clone());
+        self.persist_root_requests(cx);
+        cx.notify();
+        Some(copy)
+    }
+
+    pub fn reorder_root_request_before(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(from) = self.root_requests.iter().position(|r| r.id == source_id) else {
+            return;
+        };
+        let Some(target_idx) = self.root_requests.iter().position(|r| r.id == target_id) else {
+            return;
+        };
+        self.push_tree_undo();
+        let req = self.root_requests.remove(from);
+        let insert_idx = if from < target_idx {
+            target_idx - 1
+        } else {
+            target_idx
+        };
+        self.root_requests.insert(insert_idx, req);
+        self.persist_root_requests(cx);
+        cx.notify();
+    }
+
+    pub fn move_root_request_to_collection(
+        &mut self,
+        request_id: &str,
+        target_col_id: &str,
+        target_folder_id: Option<&str>,
+        before_node_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(src_pos) = self.root_requests.iter().position(|r| r.id == request_id) else {
+            return false;
+        };
+        let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return false;
+        };
+        let prev = self.snapshot_tree();
+        let req = self.root_requests.remove(src_pos);
+        let node = CollectionNode::Request(req.clone());
+        let inserted = if let Some(before_id) = before_node_id {
+            self.collections[dst_idx].insert_node_before(before_id, node)
+        } else if let Some(folder_id) = target_folder_id {
+            self.collections[dst_idx].insert_node_into_folder(folder_id, node)
+        } else {
+            self.collections[dst_idx].insert_node_at_root(node);
+            true
+        };
+        if !inserted {
+            self.root_requests.insert(src_pos, req);
+            return false;
+        }
+        self.record_tree_undo(prev);
+        let dst_snap = self.collections[dst_idx].clone();
+        self.persist_root_requests(cx);
+        self.persist_collection(dst_snap, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn move_collection_request_to_root_list(
+        &mut self,
+        source_col_id: &str,
+        node_id: &str,
+        before_root_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(src_idx) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return false;
+        };
+        let prev = self.snapshot_tree();
+        let Some(node) = self.collections[src_idx].take_node(node_id) else {
+            return false;
+        };
+        let CollectionNode::Request(req) = node else {
+            self.collections[src_idx].insert_node_at_root(node);
+            return false;
+        };
+        if let Some(target_id) = before_root_id
+            && let Some(pos) = self.root_requests.iter().position(|r| r.id == target_id)
+        {
+            self.root_requests.insert(pos, req);
+        } else {
+            self.root_requests.push(req);
+        }
+        self.record_tree_undo(prev);
+        let src_snap = self.collections[src_idx].clone();
+        self.persist_collection(src_snap, cx);
+        self.persist_root_requests(cx);
+        cx.notify();
+        true
+    }
+
+    pub fn export_root_request_to_path(
+        &self,
+        request_id: &str,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.root_request(request_id).cloned() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { storage::write_pretty_json(&path, &snapshot) })
                 .await;
             if let Err(err) = result {
                 this.update(cx, |state, cx| {
@@ -268,6 +598,38 @@ impl CollectionsState {
                 })
                 .ok();
             }
+        })
+        .detach();
+    }
+
+    fn persist_collection(&mut self, collection: Collection, cx: &mut Context<Self>) {
+        let col_id = collection.id.clone();
+        if self.persisting_ids.contains(&col_id) {
+            self.dirty_persist_ids.insert(col_id);
+            return;
+        }
+        self.persisting_ids.insert(col_id.clone());
+        self.dirty_persist_ids.remove(&col_id);
+        let storage = cx.global::<StorageService>().clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { storage.save_collection(&collection) })
+                .await;
+            this.update(cx, |state, cx| {
+                state.persisting_ids.remove(&col_id);
+                match result {
+                    Ok(()) => state.error = None,
+                    Err(err) => state.error = Some(err.to_string()),
+                }
+                if state.dirty_persist_ids.remove(&col_id)
+                    && let Some(latest) = state.collection(&col_id).cloned()
+                {
+                    state.persist_collection(latest, cx);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -344,6 +706,38 @@ impl CollectionsState {
         cx.notify();
     }
 
+    pub fn reorder_collection(
+        &mut self,
+        source_col_id: &str,
+        target_col_id: &str,
+        insert_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if source_col_id == target_col_id {
+            return;
+        }
+        let Some(from) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return;
+        };
+        let Some(target_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return;
+        };
+        self.push_tree_undo();
+        let col = self.collections.remove(from);
+        let adj_target = if from < target_idx {
+            target_idx - 1
+        } else {
+            target_idx
+        };
+        let insert_idx = if insert_after {
+            adj_target + 1
+        } else {
+            adj_target
+        };
+        self.collections.insert(insert_idx.min(self.collections.len()), col);
+        cx.notify();
+    }
+
     pub fn reorder_node_before(
         &mut self,
         collection_id: &str,
@@ -351,11 +745,32 @@ impl CollectionsState {
         target_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.snapshot_tree();
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
             return;
         };
         if collection.reorder_node_before(source_id, target_id) {
             let snapshot = collection.clone();
+            self.record_tree_undo(prev);
+            self.persist_collection(snapshot, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn reorder_node_after(
+        &mut self,
+        collection_id: &str,
+        source_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let prev = self.snapshot_tree();
+        let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
+            return;
+        };
+        if collection.reorder_node_after(source_id, target_id) {
+            let snapshot = collection.clone();
+            self.record_tree_undo(prev);
             self.persist_collection(snapshot, cx);
             cx.notify();
         }
@@ -368,11 +783,13 @@ impl CollectionsState {
         folder_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.snapshot_tree();
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
             return;
         };
         if collection.move_node_into_folder(source_id, folder_id) {
             let snapshot = collection.clone();
+            self.record_tree_undo(prev);
             self.persist_collection(snapshot, cx);
             cx.notify();
         }
@@ -384,11 +801,13 @@ impl CollectionsState {
         source_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let prev = self.snapshot_tree();
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
             return;
         };
         if collection.move_node_to_root(source_id) {
             let snapshot = collection.clone();
+            self.record_tree_undo(prev);
             self.persist_collection(snapshot, cx);
             cx.notify();
         }
@@ -410,11 +829,13 @@ impl CollectionsState {
         let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
             return Vec::new();
         };
+        let prev = self.snapshot_tree();
         let Some(node) = self.collections[src_idx].take_node(node_id) else {
             return Vec::new();
         };
         let moved_ids = crate::models::collection::collect_request_ids(&node);
         self.collections[dst_idx].insert_node_at_root(node);
+        self.record_tree_undo(prev);
         let src_snap = self.collections[src_idx].clone();
         let dst_snap = self.collections[dst_idx].clone();
         self.persist_collection(src_snap, cx);
@@ -443,6 +864,7 @@ impl CollectionsState {
         if !self.collections[dst_idx].contains_node(target_folder_id) {
             return Vec::new();
         }
+        let prev = self.snapshot_tree();
         let Some(node) = self.collections[src_idx].take_node(node_id) else {
             return Vec::new();
         };
@@ -451,6 +873,7 @@ impl CollectionsState {
             self.collections[src_idx].insert_node_at_root(node);
             return Vec::new();
         }
+        self.record_tree_undo(prev);
         let src_snap = self.collections[src_idx].clone();
         let dst_snap = self.collections[dst_idx].clone();
         self.persist_collection(src_snap, cx);
@@ -479,6 +902,7 @@ impl CollectionsState {
         if !self.collections[dst_idx].contains_node(target_node_id) {
             return Vec::new();
         }
+        let prev = self.snapshot_tree();
         let Some(node) = self.collections[src_idx].take_node(node_id) else {
             return Vec::new();
         };
@@ -487,6 +911,45 @@ impl CollectionsState {
             self.collections[src_idx].insert_node_at_root(node);
             return Vec::new();
         }
+        self.record_tree_undo(prev);
+        let src_snap = self.collections[src_idx].clone();
+        let dst_snap = self.collections[dst_idx].clone();
+        self.persist_collection(src_snap, cx);
+        self.persist_collection(dst_snap, cx);
+        cx.notify();
+        moved_ids
+    }
+
+    pub fn move_node_between_collections_after(
+        &mut self,
+        source_col_id: &str,
+        node_id: &str,
+        target_col_id: &str,
+        target_node_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if source_col_id == target_col_id {
+            return Vec::new();
+        }
+        let Some(src_idx) = self.collections.iter().position(|c| c.id == source_col_id) else {
+            return Vec::new();
+        };
+        let Some(dst_idx) = self.collections.iter().position(|c| c.id == target_col_id) else {
+            return Vec::new();
+        };
+        if !self.collections[dst_idx].contains_node(target_node_id) {
+            return Vec::new();
+        }
+        let prev = self.snapshot_tree();
+        let Some(node) = self.collections[src_idx].take_node(node_id) else {
+            return Vec::new();
+        };
+        let moved_ids = crate::models::collection::collect_request_ids(&node);
+        if !self.collections[dst_idx].insert_node_after(target_node_id, node.clone()) {
+            self.collections[src_idx].insert_node_at_root(node);
+            return Vec::new();
+        }
+        self.record_tree_undo(prev);
         let src_snap = self.collections[src_idx].clone();
         let dst_snap = self.collections[dst_idx].clone();
         self.persist_collection(src_snap, cx);
@@ -735,7 +1198,7 @@ impl CollectionsState {
             raw_name.trim().to_string()
         };
 
-        if let (Some(col_id), Some(req_id)) = (active_col, active_req)
+        if let (Some(col_id), Some(req_id)) = (active_col.clone(), active_req.clone())
             && let Some(collection) = self.collections.iter_mut().find(|c| c.id == col_id)
             && let Some(saved) = collection.find_request_mut(&req_id)
         {
@@ -743,26 +1206,48 @@ impl CollectionsState {
             saved.request = definition;
             let snapshot = collection.clone();
             self.persist_collection(snapshot, cx);
-            request_state.update(cx, |r, cx| r.mark_saved(col_id, req_id, final_name, cx));
+            request_state.update(cx, |r, cx| r.mark_saved(Some(col_id), req_id, final_name, cx));
             cx.notify();
             return;
         }
 
-        if self.collections.is_empty() {
-            self.collections.push(Collection::new("My Collection"));
+        if let Some(col_id) = active_col
+            && let Some(collection) = self.collections.iter_mut().find(|c| c.id == col_id)
+        {
+            let saved = SavedRequest {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: final_name.clone(),
+                request: definition,
+            };
+            let req_id = saved.id.clone();
+            collection.items.push(CollectionNode::Request(saved));
+            let snapshot = collection.clone();
+            self.persist_collection(snapshot, cx);
+            request_state.update(cx, |r, cx| r.mark_saved(Some(col_id), req_id, final_name, cx));
+            cx.notify();
+            return;
         }
-        let collection = &mut self.collections[0];
-        let col_id = collection.id.clone();
+
+        if let Some(req_id) = active_req
+            && let Some(saved) = self.root_requests.iter_mut().find(|r| r.id == req_id)
+        {
+            saved.name = final_name.clone();
+            saved.request = definition;
+            self.persist_root_requests(cx);
+            request_state.update(cx, |r, cx| r.mark_saved(None, req_id, final_name, cx));
+            cx.notify();
+            return;
+        }
+
         let saved = SavedRequest {
             id: uuid::Uuid::new_v4().to_string(),
             name: final_name.clone(),
             request: definition,
         };
         let req_id = saved.id.clone();
-        collection.items.push(CollectionNode::Request(saved));
-        let snapshot = collection.clone();
-        self.persist_collection(snapshot, cx);
-        request_state.update(cx, |r, cx| r.mark_saved(col_id, req_id, final_name, cx));
+        self.root_requests.push(saved);
+        self.persist_root_requests(cx);
+        request_state.update(cx, |r, cx| r.mark_saved(None, req_id, final_name, cx));
         cx.notify();
     }
 }
@@ -781,6 +1266,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct InMemoryStorage {
         data: Arc<Mutex<HashMap<String, Collection>>>,
+        roots: Arc<Mutex<Vec<SavedRequest>>>,
     }
 
     impl StorageBackend for InMemoryStorage {
@@ -800,6 +1286,15 @@ mod tests {
 
         fn delete_collection(&self, collection_id: &str) -> Result<(), StorageError> {
             self.data.lock().unwrap().remove(collection_id);
+            Ok(())
+        }
+
+        fn load_root_requests(&self) -> Result<Vec<SavedRequest>, StorageError> {
+            Ok(self.roots.lock().unwrap().clone())
+        }
+
+        fn save_root_requests(&self, requests: &[SavedRequest]) -> Result<(), StorageError> {
+            *self.roots.lock().unwrap() = requests.to_vec();
             Ok(())
         }
 
@@ -853,6 +1348,21 @@ mod tests {
         let request = cx.new(|_| RequestState::new());
 
         request.update(cx, |r, cx| {
+            r.set_request_name("Standalone".to_string(), cx);
+            r.set_url("https://api.example.com/root".to_string(), cx);
+        });
+        collections.update(cx, |c, cx| {
+            c.save_current_request(&request, cx);
+        });
+        cx.run_until_parked();
+        assert!(storage.load_collections().unwrap().is_empty());
+        assert_eq!(storage.load_root_requests().unwrap().len(), 1);
+        assert_eq!(storage.load_root_requests().unwrap()[0].name, "Standalone");
+        assert!(request.read_with(cx, |r, _| r.active_collection_id().is_none()));
+
+        let col_id = collections.update(cx, |c, cx| c.create_collection("Core".to_string(), cx));
+        request.update(cx, |r, cx| {
+            r.reset_blank_in_collection(Some(col_id.clone()), cx);
             r.set_request_name("Healthcheck".to_string(), cx);
             r.set_method(HttpMethod::Post, cx);
             r.set_url("https://api.example.com/health".to_string(), cx);
@@ -864,13 +1374,14 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let (col_id, req_id) = request.read_with(cx, |r, _| {
+        let (saved_col_id, req_id) = request.read_with(cx, |r, _| {
             assert!(!r.is_dirty());
             (
                 r.active_collection_id().unwrap().to_string(),
                 r.active_request_id().unwrap().to_string(),
             )
         });
+        assert_eq!(saved_col_id, col_id);
 
         collections.update(cx, |c, cx| {
             let folder_id = c
@@ -969,5 +1480,51 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, imported_id);
         assert_eq!(saved[0].name, "Postman Imported");
+    }
+
+    #[gpui::test]
+    async fn tree_undo_redo_and_variable_reorder_persist(cx: &mut TestAppContext) {
+        let storage = InMemoryStorage::default();
+        cx.set_global(StorageService::new(Arc::new(storage.clone())));
+
+        let collections = cx.new(|_| CollectionsState::new());
+        let (col_id, r1, r2, v1, v2) = collections.update(cx, |c, cx| {
+            let cid = c.create_collection("Tree".to_string(), cx);
+            let r1 = c.create_request(&cid, None, "First".to_string(), cx).unwrap();
+            let r2 = c.create_request(&cid, None, "Second".to_string(), cx).unwrap();
+            let v1 = c.add_collection_variable(&cid, cx).unwrap();
+            let v2 = c.add_collection_variable(&cid, cx).unwrap();
+            (cid, r1.id, r2.id, v1, v2)
+        });
+
+        collections.update(cx, |c, cx| {
+            c.reorder_node_after(&col_id, &r1, &r2, cx);
+            let order: Vec<&str> = c.collection(&col_id).unwrap().items.iter().map(CollectionNode::id).collect();
+            assert_eq!(order, vec![r2.as_str(), r1.as_str()]);
+
+            assert!(c.undo_tree(cx));
+            let undone: Vec<&str> = c.collection(&col_id).unwrap().items.iter().map(CollectionNode::id).collect();
+            assert_eq!(undone, vec![r1.as_str(), r2.as_str()]);
+
+            assert!(c.redo_tree(cx));
+            let redone: Vec<&str> = c.collection(&col_id).unwrap().items.iter().map(CollectionNode::id).collect();
+            assert_eq!(redone, vec![r2.as_str(), r1.as_str()]);
+
+            c.reorder_collection_variable(&col_id, &v2, &v1, cx);
+            let vars: Vec<&str> = c.collection(&col_id).unwrap().variables.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(vars, vec![v2.as_str(), v1.as_str()]);
+        });
+        cx.run_until_parked();
+        let stored_vars: Vec<String> = storage
+            .load_collections()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == col_id)
+            .unwrap()
+            .variables
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(stored_vars, vec![v2, v1]);
     }
 }

@@ -132,10 +132,9 @@ impl Render for RequestTabsView {
             let drag_data = DraggedTab {
                 tab_id: tab.tab_id.clone(),
                 name: tab.name.clone().into(),
-                method: if is_collection {
-                    None
-                } else {
-                    Some(tab.definition.method)
+                method: match tab.kind {
+                    TabKind::Collection { .. } => None,
+                    TabKind::Request | TabKind::History { .. } => Some(tab.definition.method),
                 },
                 position: Point::default(),
             };
@@ -303,9 +302,18 @@ impl Render for RequestTabsView {
                     .border_color(theme::border_default())
                     .hover(|s| s.bg(theme::bg_elevated()))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        let target_col = this.tabs_state.read(cx).active_tab().and_then(|tab| {
+                            match &tab.kind {
+                                TabKind::Collection { collection_id } => {
+                                    Some(collection_id.clone())
+                                }
+                                TabKind::Request => tab.collection_id.clone(),
+                                TabKind::History { .. } => None,
+                            }
+                        });
                         let req = this.request_state.clone();
                         this.tabs_state.update(cx, |tabs, cx| {
-                            tabs.open_new_tab(&req, cx);
+                            tabs.open_new_tab_in_collection(target_col, &req, cx);
                         });
                         cx.emit(RequestTabsEvent::SelectedTab);
                     }))

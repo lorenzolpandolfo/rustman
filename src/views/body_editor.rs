@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use gpui::{
-    Context, Entity, PathPromptOptions, Render, SharedString, Subscription, Window, div,
+    Context, Entity, PathPromptOptions, Render, SharedString, Subscription, Task, Window, div,
     prelude::*, px,
 };
 
+use crate::components::icons::{IconName, icon};
 use crate::components::theme;
 use crate::models::http::{FormDataField, FormDataFieldType, RawContentType, RequestBodyKind};
 use crate::state::request::RequestState;
@@ -25,6 +27,10 @@ pub struct BodyEditorView {
     graphql_vars_input: Entity<TextInputView>,
     url_encoded_editor: Entity<KeyValueEditorView>,
     form_data_rows: HashMap<String, FormDataRowInputs>,
+    beautified_raw: bool,
+    beautified_raw_task: Option<Task<()>>,
+    beautified_gql_vars: bool,
+    beautified_gql_vars_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,8 +74,9 @@ impl BodyEditorView {
         });
 
         let url_encoded_state = request_state.clone();
-        let url_encoded_editor = cx
-            .new(|cx| KeyValueEditorView::new(url_encoded_state, KeyValueKind::FormUrlEncoded, cx));
+        let url_encoded_editor = cx.new(|cx| {
+            KeyValueEditorView::new(url_encoded_state, KeyValueKind::FormUrlEncoded, None, cx)
+        });
 
         let observer = cx.observe(&request_state, |this, _, cx| {
             this.sync_inputs(cx);
@@ -107,10 +114,71 @@ impl BodyEditorView {
             graphql_vars_input,
             url_encoded_editor,
             form_data_rows: HashMap::new(),
+            beautified_raw: false,
+            beautified_raw_task: None,
+            beautified_gql_vars: false,
+            beautified_gql_vars_task: None,
             _subscriptions: vec![observer, raw_sub, query_sub, vars_sub],
         };
         view.sync_inputs(cx);
         view
+    }
+
+    fn beautify_raw(&mut self, cx: &mut Context<Self>) {
+        let ok = self
+            .request_state
+            .update(cx, |state, cx| state.beautify_raw_json(cx));
+        if ok {
+            self.beautified_raw = true;
+            self.beautified_raw_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+                this.update(cx, |view, cx| {
+                    view.beautified_raw = false;
+                    view.beautified_raw_task = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.notify();
+        }
+    }
+
+    fn beautify_gql_vars(&mut self, cx: &mut Context<Self>) {
+        let ok = self
+            .request_state
+            .update(cx, |state, cx| state.beautify_graphql_variables_json(cx));
+        if ok {
+            self.beautified_gql_vars = true;
+            self.beautified_gql_vars_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+                this.update(cx, |view, cx| {
+                    view.beautified_gql_vars = false;
+                    view.beautified_gql_vars_task = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_beautified_raw(&self) -> bool {
+        self.beautified_raw
+    }
+
+    #[cfg(test)]
+    pub fn raw_input(&self) -> &Entity<TextInputView> {
+        &self.raw_input
+    }
+
+    #[cfg(test)]
+    pub fn trigger_beautify_raw_for_test(&mut self, cx: &mut Context<Self>) {
+        self.beautify_raw(cx);
     }
 
     fn sync_inputs(&mut self, cx: &mut Context<Self>) {
@@ -374,25 +442,41 @@ impl BodyEditorView {
 
         toolbar = toolbar.child(type_pills);
         if content_type == RawContentType::Json {
-            toolbar = toolbar.child(
-                div()
-                    .id("raw-format-json")
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(theme::bg_elevated())
-                    .border_1()
-                    .border_color(theme::border_default())
-                    .text_color(theme::text_primary())
-                    .hover(|style| style.bg(theme::border_default()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.request_state
-                            .update(cx, |state, cx| state.beautify_raw_json(cx));
-                    }))
-                    .child("Beautify"),
-            );
+            let mut btn = div()
+                .id("raw-format-json")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_xs()
+                .bg(theme::bg_elevated())
+                .border_1()
+                .border_color(if self.beautified_raw {
+                    theme::accent_primary()
+                } else {
+                    theme::border_default()
+                })
+                .text_color(if self.beautified_raw {
+                    theme::accent_primary()
+                } else {
+                    theme::text_primary()
+                })
+                .hover(|style| style.bg(theme::border_default()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.beautify_raw(cx);
+                }));
+            if self.beautified_raw {
+                btn = btn
+                    .child(icon(IconName::Check, 11.0, theme::accent_primary()))
+                    .child("Beautified");
+            } else {
+                btn = btn.child("Beautify");
+            }
+            toolbar = toolbar.child(btn);
         }
 
         div()
@@ -726,8 +810,9 @@ impl BodyEditorView {
         div()
             .flex_1()
             .flex()
-            .items_center()
-            .px(px(16.0))
+            .flex_col()
+            .items_start()
+            .p(px(14.0))
             .child(row)
     }
 
@@ -766,9 +851,13 @@ impl BodyEditorView {
                             .text_color(theme::text_muted())
                             .child("Variables (JSON)"),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let mut btn = div()
                             .id("gql-format-vars")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
@@ -776,15 +865,29 @@ impl BodyEditorView {
                             .text_xs()
                             .bg(theme::bg_elevated())
                             .border_1()
-                            .border_color(theme::border_default())
-                            .text_color(theme::text_primary())
+                            .border_color(if self.beautified_gql_vars {
+                                theme::accent_primary()
+                            } else {
+                                theme::border_default()
+                            })
+                            .text_color(if self.beautified_gql_vars {
+                                theme::accent_primary()
+                            } else {
+                                theme::text_primary()
+                            })
                             .hover(|style| style.bg(theme::border_default()))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.request_state
-                                    .update(cx, |state, cx| state.beautify_graphql_variables_json(cx));
-                            }))
-                            .child("Beautify"),
-                    ),
+                                this.beautify_gql_vars(cx);
+                            }));
+                        if self.beautified_gql_vars {
+                            btn = btn
+                                .child(icon(IconName::Check, 11.0, theme::accent_primary()))
+                                .child("Beautified");
+                        } else {
+                            btn = btn.child("Beautify");
+                        }
+                        btn
+                    }),
             )
             .child(self.graphql_vars_input.clone());
 

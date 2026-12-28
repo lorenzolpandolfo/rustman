@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use gpui::{
-    ClipboardItem, Context, Entity, Focusable, MouseButton, Render, SharedString, Subscription,
-    Window, deferred, div, prelude::*, px, rems,
+    App, ClipboardItem, Context, CursorStyle, Entity, EventEmitter, Focusable, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Subscription, Task, Window,
+    div, prelude::*, px, relative, rems,
 };
 
 use crate::components::button::{Button, ButtonVariant};
@@ -11,33 +14,31 @@ use crate::components::theme;
 use crate::models::auth::AuthConfig;
 use crate::models::http::{HttpMethod, RequestBodyKind};
 use crate::services::curl;
-use crate::services::variables::{self, EffectiveAuth, VariableScopeKind};
+use crate::services::variables::{self, EffectiveAuth};
 use crate::state::collections::CollectionsState;
 use crate::state::request::RequestState;
 use crate::state::variables::VariablesState;
 use crate::views::auth_editor::AuthEditorView;
 use crate::views::body_editor::BodyEditorView;
 use crate::views::key_value_editor::{KeyValueEditorView, KeyValueKind};
+use crate::views::response_panel::ResponsePanelView;
 use crate::views::script_editor::ScriptEditorView;
 use crate::views::text_input::{TextInputEvent, TextInputView};
+use crate::views::var_autocomplete::render_var_autocomplete_popup;
 
-pub(crate) fn format_autocomplete_value_preview(value: &str) -> String {
-    let single_line: String = value
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    let mut chars = single_line.chars();
-    let prefix: String = chars.by_ref().take(14).collect();
-    if let Some(fifteenth) = chars.next() {
-        if chars.next().is_some() {
-            format!("{prefix}…")
-        } else {
-            format!("{prefix}{fifteenth}")
-        }
-    } else {
-        prefix
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestLayoutMode {
+    #[default]
+    SideBySide,
+    Stacked,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestEditorEvent {
+    OpenCollectionOverview(String),
+}
+
+impl EventEmitter<RequestEditorEvent> for RequestEditorView {}
 
 fn default_tab_for_request(method: HttpMethod, active_param_count: usize) -> RequestTab {
     if method == HttpMethod::Post && active_param_count == 0 {
@@ -60,6 +61,7 @@ pub struct RequestEditorView {
     collections_state: Entity<CollectionsState>,
     variables_state: Entity<VariablesState>,
     request_state: Entity<RequestState>,
+    response_panel: Entity<ResponsePanelView>,
     url_input: Entity<TextInputView>,
     params_editor: Entity<KeyValueEditorView>,
     headers_editor: Entity<KeyValueEditorView>,
@@ -70,7 +72,15 @@ pub struct RequestEditorView {
     last_load_generation: u64,
     method_dropdown_open: bool,
     copied_curl: bool,
+    copied_curl_reset_task: Option<Task<()>>,
+    saved_feedback: bool,
+    saved_reset_task: Option<Task<()>>,
     editor_height: f32,
+    layout_mode: RequestLayoutMode,
+    split_ratio: f32,
+    is_resizing_split: bool,
+    split_origin_x: Pixels,
+    split_origin_ratio: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,6 +89,7 @@ impl RequestEditorView {
         collections_state: Entity<CollectionsState>,
         variables_state: Entity<VariablesState>,
         request_state: Entity<RequestState>,
+        response_panel: Entity<ResponsePanelView>,
         cx: &mut Context<Self>,
     ) -> Self {
         let (initial_url, initial_method, initial_param_count, initial_load_gen) = {
@@ -101,39 +112,55 @@ impl RequestEditorView {
         });
 
         let params_state = request_state.clone();
-        let params_editor =
-            cx.new(|cx| KeyValueEditorView::new(params_state, KeyValueKind::QueryParams, cx));
+        let params_editor = cx
+            .new(|cx| KeyValueEditorView::new(params_state, KeyValueKind::QueryParams, None, cx));
         let headers_state = request_state.clone();
-        let headers_editor =
-            cx.new(|cx| KeyValueEditorView::new(headers_state, KeyValueKind::Headers, cx));
+        let headers_cols = collections_state.clone();
+        let headers_vars = variables_state.clone();
+        let headers_editor = cx.new(|cx| {
+            KeyValueEditorView::new(
+                headers_state,
+                KeyValueKind::Headers,
+                Some((headers_cols, headers_vars)),
+                cx,
+            )
+        });
         let body_state = request_state.clone();
         let body_editor = cx.new(|cx| BodyEditorView::new(body_state, cx));
         let auth_cols = collections_state.clone();
+        let auth_vars = variables_state.clone();
         let auth_req = request_state.clone();
-        let auth_editor = cx.new(|cx| AuthEditorView::new(auth_cols, auth_req, cx));
+        let auth_editor = cx.new(|cx| AuthEditorView::new(auth_cols, auth_vars, auth_req, cx));
         let script_req = request_state.clone();
         let script_editor = cx.new(|cx| ScriptEditorView::new(script_req, cx));
 
         let state_observer = cx.observe(&request_state, |this, state, cx| {
-            let (state_url, method, param_count, load_gen) = {
+            let (state_url, method, param_count, load_gen, is_dirty) = {
                 let s = state.read(cx);
                 (
                     s.url().to_string(),
                     s.method(),
                     s.active_query_param_count(),
                     s.load_generation(),
+                    s.is_dirty(),
                 )
             };
             if load_gen != this.last_load_generation {
                 this.last_load_generation = load_gen;
                 this.active_tab = default_tab_for_request(method, param_count);
+                this.saved_feedback = false;
+                this.saved_reset_task = None;
+                this.copied_curl = false;
+                this.copied_curl_reset_task = None;
+            } else if is_dirty {
+                this.saved_feedback = false;
+                this.saved_reset_task = None;
             }
             if this.url_input.read(cx).text() != state_url {
                 this.url_input.update(cx, |input, cx| {
                     input.set_text(state_url, cx);
                 });
             }
-            this.copied_curl = false;
             this.sync_url_variables(cx);
             cx.notify();
         });
@@ -200,6 +227,7 @@ impl RequestEditorView {
             collections_state,
             variables_state,
             request_state,
+            response_panel,
             url_input,
             params_editor,
             headers_editor,
@@ -210,7 +238,15 @@ impl RequestEditorView {
             last_load_generation: initial_load_gen,
             method_dropdown_open: false,
             copied_curl: false,
+            copied_curl_reset_task: None,
+            saved_feedback: false,
+            saved_reset_task: None,
             editor_height: 260.0,
+            layout_mode: RequestLayoutMode::SideBySide,
+            split_ratio: 0.5,
+            is_resizing_split: false,
+            split_origin_x: px(0.0),
+            split_origin_ratio: 0.5,
             _subscriptions: vec![
                 state_observer,
                 vars_observer,
@@ -272,6 +308,60 @@ impl RequestEditorView {
         cx.notify();
     }
 
+    pub fn layout_mode(&self) -> RequestLayoutMode {
+        self.layout_mode
+    }
+
+    pub fn toggle_layout_mode(&mut self, cx: &mut Context<Self>) {
+        self.layout_mode = match self.layout_mode {
+            RequestLayoutMode::SideBySide => RequestLayoutMode::Stacked,
+            RequestLayoutMode::Stacked => RequestLayoutMode::SideBySide,
+        };
+        cx.notify();
+    }
+
+    fn on_split_resize_start(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_resizing_split = true;
+        self.split_origin_x = event.position.x;
+        self.split_origin_ratio = self.split_ratio;
+        cx.notify();
+    }
+
+    fn on_split_resize_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_resizing_split {
+            return;
+        }
+        let est_width = (f32::from(window.viewport_size().width) - 280.0).max(400.0);
+        let delta_ratio = f32::from(event.position.x - self.split_origin_x) / est_width;
+        let next = (self.split_origin_ratio + delta_ratio).clamp(0.25, 0.75);
+        if (next - self.split_ratio).abs() > 0.001 {
+            self.split_ratio = next;
+            cx.notify();
+        }
+    }
+
+    fn on_split_resize_end(
+        &mut self,
+        _: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_resizing_split {
+            self.is_resizing_split = false;
+            cx.notify();
+        }
+    }
+
     fn copy_as_curl(&mut self, cx: &mut Context<Self>) {
         let (def, col_id, req_id) = {
             let s = self.request_state.read(cx);
@@ -298,6 +388,15 @@ impl RequestEditorView {
         let cmd = curl::generate_curl(&resolved);
         cx.write_to_clipboard(ClipboardItem::new_string(cmd));
         self.copied_curl = true;
+        self.copied_curl_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |view, cx| {
+                view.copied_curl = false;
+                view.copied_curl_reset_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -335,8 +434,55 @@ impl RequestEditorView {
     }
 
     #[cfg(test)]
+    pub fn set_active_tab_for_test(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.set_tab(index, cx);
+    }
+
+    #[cfg(test)]
     pub fn url_input(&self) -> &Entity<TextInputView> {
         &self.url_input
+    }
+
+    #[cfg(test)]
+    pub fn body_editor(&self) -> &Entity<BodyEditorView> {
+        &self.body_editor
+    }
+
+    #[cfg(test)]
+    pub fn headers_editor(&self) -> &Entity<KeyValueEditorView> {
+        &self.headers_editor
+    }
+
+    fn breadcrumb_segments(&self, cx: &App) -> (bool, Vec<String>) {
+        let state = self.request_state.read(cx);
+        let col_id = state.active_collection_id();
+        let req_id = state.active_request_id();
+        let req_name = state.request_name().to_string();
+        let cols = self.collections_state.read(cx);
+        match (col_id, req_id) {
+            (Some(cid), Some(rid)) => {
+                let path = cols.request_breadcrumb(cid, rid);
+                if path.is_empty() {
+                    (false, vec![req_name])
+                } else {
+                    (true, path)
+                }
+            }
+            (Some(cid), None) => {
+                if let Some(col) = cols.collection(cid) {
+                    (true, vec![col.name.clone(), req_name])
+                } else {
+                    (false, vec!["Unsaved".to_string(), req_name])
+                }
+            }
+            (None, Some(_)) => (false, vec![req_name]),
+            (None, None) => (false, vec!["Unsaved".to_string(), req_name]),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn breadcrumb_segments_for_test(&self, cx: &App) -> Vec<String> {
+        self.breadcrumb_segments(cx).1
     }
 
     #[cfg(test)]
@@ -347,6 +493,20 @@ impl RequestEditorView {
     #[cfg(test)]
     pub fn is_params_tab_active(&self) -> bool {
         self.active_tab == RequestTab::Params
+    }
+
+    pub fn mark_saved_feedback(&mut self, cx: &mut Context<Self>) {
+        self.saved_feedback = true;
+        self.saved_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |view, cx| {
+                view.saved_feedback = false;
+                view.saved_reset_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     pub fn focus_url_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -369,26 +529,12 @@ impl Render for RequestEditorView {
             )
         };
 
-        let (col_id, req_id, req_name) = {
-            let state = self.request_state.read(cx);
-            (
-                state.active_collection_id().map(ToOwned::to_owned),
-                state.active_request_id().map(ToOwned::to_owned),
-                state.request_name().to_string(),
-            )
-        };
-        let is_saved = col_id.is_some() && req_id.is_some();
-        let segments = match (&col_id, &req_id) {
-            (Some(cid), Some(rid)) => {
-                let path = self.collections_state.read(cx).request_breadcrumb(cid, rid);
-                if path.is_empty() {
-                    vec![req_name]
-                } else {
-                    path
-                }
-            }
-            _ => vec!["Unsaved".to_string(), req_name],
-        };
+        let col_id = self
+            .request_state
+            .read(cx)
+            .active_collection_id()
+            .map(ToOwned::to_owned);
+        let (has_collection_root, segments) = self.breadcrumb_segments(cx);
 
         let mut breadcrumb = div()
             .flex()
@@ -447,12 +593,30 @@ impl Render for RequestEditorView {
                     .rounded(px(5.0))
                     .text_xs()
                     .text_color(theme::text_muted());
-                if idx == 0 && is_saved {
-                    crumb = crumb.child(icon(IconName::BookOpen, 11.0, theme::text_muted()));
-                } else if idx > 0 {
-                    crumb = crumb.child(icon(IconName::Folder, 11.0, theme::text_muted()));
+                if idx == 0 && has_collection_root {
+                    let target_col = col_id.clone().unwrap_or_default();
+                    breadcrumb = breadcrumb.child(
+                        crumb
+                            .id("breadcrumb-collection")
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(theme::bg_elevated())
+                                    .text_color(theme::text_primary())
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(RequestEditorEvent::OpenCollectionOverview(
+                                    target_col.clone(),
+                                ));
+                            }))
+                            .child(icon(IconName::BookOpen, 11.0, theme::text_muted()))
+                            .child(segment),
+                    );
+                } else {
+                    if idx > 0 {
+                        crumb = crumb.child(icon(IconName::Folder, 11.0, theme::text_muted()));
+                    }
+                    breadcrumb = breadcrumb.child(crumb.child(segment));
                 }
-                breadcrumb = breadcrumb.child(crumb.child(segment));
             }
         }
 
@@ -473,6 +637,33 @@ impl Render for RequestEditorView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("toggle-request-layout-btn")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .hover(|style| style.bg(theme::border_default()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_layout_mode(cx);
+                            }))
+                            .child(icon(
+                                match self.layout_mode {
+                                    RequestLayoutMode::SideBySide => IconName::Rows,
+                                    RequestLayoutMode::Stacked => IconName::Columns,
+                                },
+                                13.0,
+                                theme::text_muted(),
+                            )),
+                    )
                     .child(
                         div()
                             .id("copy-curl-btn")
@@ -529,7 +720,7 @@ impl Render for RequestEditorView {
                             .cursor_pointer()
                             .bg(theme::bg_elevated())
                             .border_1()
-                            .border_color(if is_dirty {
+                            .border_color(if self.saved_feedback || is_dirty {
                                 theme::accent_primary()
                             } else {
                                 theme::border_default()
@@ -542,9 +733,22 @@ impl Render for RequestEditorView {
                                 this.collections_state.update(cx, |cols, cx| {
                                     cols.save_current_request(&req_state, cx);
                                 });
+                                this.mark_saved_feedback(cx);
                             }))
-                            .child(icon(IconName::Save, 12.0, theme::text_muted()))
-                            .child("Save")
+                            .child(icon(
+                                if self.saved_feedback {
+                                    IconName::Check
+                                } else {
+                                    IconName::Save
+                                },
+                                12.0,
+                                if self.saved_feedback {
+                                    theme::accent_primary()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            ))
+                            .child(if self.saved_feedback { "Saved" } else { "Save" })
                             .child(
                                 div()
                                     .text_color(theme::text_muted())
@@ -560,6 +764,15 @@ impl Render for RequestEditorView {
             .p(px(14.0))
             .bg(theme::bg_surface())
             .child(title_row);
+        if self.layout_mode == RequestLayoutMode::SideBySide {
+            container = container
+                .flex_1()
+                .min_h_0()
+                .h_full()
+                .on_mouse_move(cx.listener(Self::on_split_resize_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_resize_end))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_resize_end));
+        }
 
         let unified_url_group = div()
             .flex()
@@ -636,105 +849,15 @@ impl Render for RequestEditorView {
             );
 
         let mut bar_wrapper = div().relative().child(bar);
-        if let Some((suggestions, selected_idx, replace_range)) =
-            self.url_input.read(cx).active_autocomplete(window)
-        {
-            let mut popup = div()
-                .id("url-var-autocomplete")
-                .absolute()
-                .top(px(40.0))
-                .left(px(100.0))
-                .w(px(380.0))
-                .max_h(px(220.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .p(px(4.0))
-                .rounded(px(6.0))
-                .bg(theme::bg_surface())
-                .border_1()
-                .border_color(theme::border_default())
-                .shadow_lg();
-
-            for (idx, suggestion) in suggestions.into_iter().enumerate() {
-                let is_selected = idx == selected_idx;
-                let (scope_label, scope_color) = match suggestion.scope {
-                    VariableScopeKind::Collection => ("Collection", theme::accent_postman()),
-                    VariableScopeKind::Global => ("Global", theme::accent_primary()),
-                };
-                let key = suggestion.key.clone();
-                let range = replace_range.clone();
-                popup = popup.child(
-                    div()
-                        .id(SharedString::from(format!("var-sugg-{idx}-{key}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(4.0))
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            theme::bg_elevated()
-                        } else {
-                            theme::bg_surface()
-                        })
-                        .hover(|s| s.bg(theme::bg_elevated()))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.url_input.update(cx, |input, cx| {
-                                    input.apply_template_completion(
-                                        range.clone(),
-                                        &key,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                                this.url_input
-                                    .read(cx)
-                                    .focus_handle(cx)
-                                    .focus(window, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::var_resolved_color())
-                                .flex_shrink_0()
-                                .child(format!("{{{{{}}}}}", suggestion.key)),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(theme::bg_input())
-                                .border_1()
-                                .border_color(scope_color)
-                                .text_xs()
-                                .text_color(scope_color)
-                                .flex_shrink_0()
-                                .child(scope_label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_family(theme::mono_font())
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .child(format_autocomplete_value_preview(&suggestion.value)),
-                        ),
-                );
-            }
-
-            bar_wrapper = bar_wrapper.child(deferred(popup).with_priority(10));
+        if let Some(popup) = render_var_autocomplete_popup(
+            "url",
+            40.0,
+            100.0,
+            self.url_input.clone(),
+            window,
+            cx,
+        ) {
+            bar_wrapper = bar_wrapper.child(popup);
         }
 
         container = container.child(bar_wrapper);
@@ -862,23 +985,88 @@ impl Render for RequestEditorView {
             RequestTab::Scripts => self.script_editor.clone().into_any_element(),
         };
 
-        container.child(
-            div()
-                .flex()
-                .flex_col()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(theme::border_default())
-                .overflow_hidden()
-                .child(tab_bar)
-                .child(div().h(px(self.editor_height)).child(active_editor)),
-        )
+        match self.layout_mode {
+            RequestLayoutMode::SideBySide => {
+                let left_box = div()
+                    .flex()
+                    .flex_col()
+                    .w(relative(self.split_ratio))
+                    .min_w(px(260.0))
+                    .h_full()
+                    .min_h_0()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme::border_default())
+                    .overflow_hidden()
+                    .child(tab_bar)
+                    .child(div().flex_1().min_h_0().child(active_editor));
+
+                let split_handle = div()
+                    .id("req-resp-split-handle")
+                    .w(px(8.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_split_resize_start))
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(36.0))
+                            .rounded(px(2.0))
+                            .bg(if self.is_resizing_split {
+                                theme::accent_primary()
+                            } else {
+                                theme::border_default()
+                            }),
+                    );
+
+                let right_box = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(260.0))
+                    .h_full()
+                    .min_h_0()
+                    .rounded(px(8.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_default())
+                    .overflow_hidden()
+                    .child(self.response_panel.clone());
+
+                container.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(left_box)
+                        .child(split_handle)
+                        .child(right_box),
+                )
+            }
+            RequestLayoutMode::Stacked => container.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme::border_default())
+                    .overflow_hidden()
+                    .child(tab_bar)
+                    .child(div().h(px(self.editor_height)).child(active_editor)),
+            ),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::format_autocomplete_value_preview;
+    use crate::views::var_autocomplete::format_autocomplete_value_preview;
 
     #[test]
     fn formats_autocomplete_value_preview_to_single_line_max_15_chars() {

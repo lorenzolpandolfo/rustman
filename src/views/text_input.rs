@@ -1,11 +1,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, ShapedLine, SharedString, Style, Subscription, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rems, rgba, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, deferred, div, fill,
+    point, prelude::*, px, relative, rems, rgba, size,
 };
 
 use crate::components::icons::{IconName, icon};
@@ -143,6 +144,8 @@ pub enum TextInputEvent {
     Submitted(String),
     NavigateNext,
     NavigatePrev,
+    TabNext,
+    TabPrev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -150,6 +153,15 @@ pub enum CodeMode {
     #[default]
     Plain,
     Json,
+    JavaScript,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SelectionMode {
+    #[default]
+    Char,
+    Word,
+    Line,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +208,9 @@ pub struct TextInputView {
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     is_selecting: bool,
+    selection_mode: SelectionMode,
+    word_selection_anchor: Range<usize>,
+    scroll_x: Pixels,
     compact: bool,
     multiline: bool,
     borderless: bool,
@@ -218,6 +233,7 @@ pub struct TextInputView {
     autocomplete_index: usize,
     autocomplete_dismissed: bool,
     emit_navigation_events: bool,
+    emit_tab_events: bool,
 }
 
 impl EventEmitter<TextInputEvent> for TextInputView {}
@@ -263,6 +279,9 @@ impl TextInputView {
             last_bounds: None,
             last_line_height: px(line_height_for_font(DEFAULT_FONT_SIZE_PX)),
             is_selecting: false,
+            selection_mode: SelectionMode::Char,
+            word_selection_anchor: 0..0,
+            scroll_x: px(0.0),
             compact,
             multiline,
             borderless,
@@ -285,12 +304,20 @@ impl TextInputView {
             autocomplete_index: 0,
             autocomplete_dismissed: false,
             emit_navigation_events: false,
+            emit_tab_events: false,
         }
     }
 
     pub fn enable_navigation_events(&mut self, cx: &mut Context<Self>) {
         if !self.emit_navigation_events {
             self.emit_navigation_events = true;
+            cx.notify();
+        }
+    }
+
+    pub fn enable_tab_navigation(&mut self, cx: &mut Context<Self>) {
+        if !self.emit_tab_events {
+            self.emit_tab_events = true;
             cx.notify();
         }
     }
@@ -413,6 +440,72 @@ impl TextInputView {
         self.font_size_px
     }
 
+    #[cfg(test)]
+    pub fn is_find_bar_open(&self) -> bool {
+        self.find_bar_open
+    }
+
+    #[cfg(test)]
+    pub fn is_replace_bar_open(&self) -> bool {
+        self.replace_bar_open
+    }
+
+    #[cfg(test)]
+    pub fn find_input(&self) -> Option<&Entity<TextInputView>> {
+        self.find_input.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn replace_input(&self) -> Option<&Entity<TextInputView>> {
+        self.replace_input.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    #[cfg(test)]
+    pub fn active_js_completions(&self) -> Option<Vec<&'static str>> {
+        self.js_autocomplete_matches()
+            .map(|(items, _)| items.into_iter().map(|c| c.label).collect())
+    }
+
+    fn js_autocomplete_matches(&self) -> Option<(Vec<code_editor::JsCompletion>, Range<usize>)> {
+        if !self.multiline
+            || self.code_mode != CodeMode::JavaScript
+            || self.autocomplete_dismissed
+            || self.find_bar_open
+            || !self.selected_range.is_empty()
+        {
+            return None;
+        }
+        let (range, matches) =
+            code_editor::find_js_completions(&self.content, self.cursor_offset())?;
+        Some((matches, range))
+    }
+
+    fn apply_js_completion(
+        &mut self,
+        replace_range: Range<usize>,
+        item: code_editor::JsCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = replace_range.start.min(self.content.len());
+        let end = replace_range.end.min(self.content.len()).max(start);
+        let updated = format!(
+            "{}{}{}",
+            &self.content[..start],
+            item.insert_text,
+            &self.content[end..]
+        );
+        let cursor = start + item.insert_text.len().saturating_sub(item.cursor_back);
+        self.autocomplete_dismissed = false;
+        self.autocomplete_index = 0;
+        self.apply_raw_edit(updated, cursor..cursor, true, window, cx);
+    }
+
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let next = text.into();
         if self.content == next {
@@ -426,6 +519,9 @@ impl TextInputView {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
+        if end == 0 {
+            self.scroll_x = px(0.0);
+        }
         self.autocomplete_dismissed = false;
         self.autocomplete_index = 0;
         if self.find_bar_open {
@@ -625,6 +721,16 @@ impl TextInputView {
             }
             return;
         }
+        if let Some((matches, _)) = self.js_autocomplete_matches() {
+            let current = self.autocomplete_index.min(matches.len() - 1);
+            self.autocomplete_index = if current == 0 {
+                matches.len() - 1
+            } else {
+                current - 1
+            };
+            cx.notify();
+            return;
+        }
         let target = self.vertical_target_offset(-1);
         self.move_to(target, window, cx);
     }
@@ -638,6 +744,12 @@ impl TextInputView {
             } else if self.emit_navigation_events {
                 cx.emit(TextInputEvent::NavigateNext);
             }
+            return;
+        }
+        if let Some((matches, _)) = self.js_autocomplete_matches() {
+            let current = self.autocomplete_index.min(matches.len() - 1);
+            self.autocomplete_index = (current + 1) % matches.len();
+            cx.notify();
             return;
         }
         let target = self.vertical_target_offset(1);
@@ -784,9 +896,16 @@ impl TextInputView {
                 let idx = self.autocomplete_index.min(matches.len() - 1);
                 let key = matches[idx].key.clone();
                 self.apply_template_completion(range, &key, window, cx);
+            } else if self.emit_tab_events {
+                cx.emit(TextInputEvent::TabNext);
             } else if self.emit_navigation_events {
                 cx.emit(TextInputEvent::NavigateNext);
             }
+            return;
+        }
+        if let Some((matches, range)) = self.js_autocomplete_matches() {
+            let idx = self.autocomplete_index.min(matches.len() - 1);
+            self.apply_js_completion(range, matches[idx], window, cx);
             return;
         }
         let (updated, cursor) = code_editor::insert_tab(&self.content, self.selected_range.clone());
@@ -795,7 +914,9 @@ impl TextInputView {
 
     fn backtab(&mut self, _: &Backtab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline {
-            if self.emit_navigation_events {
+            if self.emit_tab_events {
+                cx.emit(TextInputEvent::TabPrev);
+            } else if self.emit_navigation_events {
                 cx.emit(TextInputEvent::NavigatePrev);
             }
             return;
@@ -889,7 +1010,17 @@ impl TextInputView {
             }
         }
         self.refresh_find_matches();
-        if let Some(find_input) = &self.find_input {
+        if show_replace {
+            if let Some(replace_input) = &self.replace_input {
+                replace_input.update(cx, |input, cx| {
+                    input.select_all_text(window, cx);
+                });
+                replace_input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        } else if let Some(find_input) = &self.find_input {
+            find_input.update(cx, |input, cx| {
+                input.select_all_text(window, cx);
+            });
             find_input.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -910,6 +1041,9 @@ impl TextInputView {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         } else if !self.multiline && self.autocomplete_matches().is_some() {
+            self.autocomplete_dismissed = true;
+            cx.notify();
+        } else if self.multiline && self.js_autocomplete_matches().is_some() {
             self.autocomplete_dismissed = true;
             cx.notify();
         } else {
@@ -1038,6 +1172,11 @@ impl TextInputView {
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         if self.multiline {
+            if let Some((matches, range)) = self.js_autocomplete_matches() {
+                let idx = self.autocomplete_index.min(matches.len() - 1);
+                self.apply_js_completion(range, matches[idx], window, cx);
+                return;
+            }
             let (updated, cursor) =
                 code_editor::smart_newline(&self.content, self.selected_range.clone());
             self.apply_raw_edit(updated, cursor..cursor, true, window, cx);
@@ -1073,6 +1212,28 @@ impl TextInputView {
         self.apply_raw_edit(updated, cursor..cursor, true, window, cx);
     }
 
+    fn line_selection_range_at(&self, offset: usize) -> Range<usize> {
+        if self.multiline {
+            let (start, end) = code_editor::line_bounds_at(&self.content, offset);
+            start..end
+        } else {
+            0..self.content.len()
+        }
+    }
+
+    fn apply_anchor_range(&mut self, hovered: Range<usize>, window: &Window, cx: &mut Context<Self>) {
+        let anchor = &self.word_selection_anchor;
+        if hovered.start < anchor.start {
+            self.selected_range = hovered.start..anchor.end;
+            self.selection_reversed = true;
+        } else {
+            self.selected_range = anchor.start..hovered.end.max(anchor.end);
+            self.selection_reversed = false;
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -1081,15 +1242,36 @@ impl TextInputView {
     ) {
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        let idx = self.index_for_mouse_position(event.position);
+        if event.click_count == 2 {
+            let range = code_editor::word_range_at(&self.content, idx);
+            self.selection_mode = SelectionMode::Word;
+            self.word_selection_anchor = range.clone();
+            self.selected_range = range;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+        } else if event.click_count >= 3 {
+            let range = self.line_selection_range_at(idx);
+            self.selection_mode = SelectionMode::Line;
+            self.word_selection_anchor = range.clone();
+            self.selected_range = range;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+            self.selection_mode = SelectionMode::Char;
+            if event.modifiers.shift {
+                self.select_to(idx, window, cx);
+            } else {
+                self.move_to(idx, window, cx);
+            }
         }
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
+        self.selection_mode = SelectionMode::Char;
     }
 
     fn on_mouse_move(
@@ -1099,7 +1281,20 @@ impl TextInputView {
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            let idx = self.index_for_mouse_position(event.position);
+            match self.selection_mode {
+                SelectionMode::Word => {
+                    let hovered = code_editor::word_range_at(&self.content, idx);
+                    self.apply_anchor_range(hovered, window, cx);
+                }
+                SelectionMode::Line => {
+                    let hovered = self.line_selection_range_at(idx);
+                    self.apply_anchor_range(hovered, window, cx);
+                }
+                SelectionMode::Char => {
+                    self.select_to(idx, window, cx);
+                }
+            }
         }
     }
 
@@ -1155,7 +1350,12 @@ impl TextInputView {
             return self.content.len();
         }
         let (line_start, line) = &self.last_lines[line_idx];
-        line_start + line.closest_index_for_x(position.x - bounds.left())
+        let x_offset = if self.multiline {
+            position.x - bounds.left()
+        } else {
+            position.x - bounds.left() + self.scroll_x
+        };
+        line_start + line.closest_index_for_x(x_offset)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -1277,27 +1477,6 @@ impl TextInputView {
                             .border_color(theme::border_default())
                             .on_click(cx.listener(|this, _, _, cx| this.find_next(cx)))
                             .child(icon(IconName::ChevronDown, 12.0, theme::text_muted())),
-                    )
-                    .child(
-                        div()
-                            .id(("find-toggle-replace", cx.entity_id()))
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .text_xs()
-                            .bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(if self.replace_bar_open {
-                                theme::accent_primary()
-                            } else {
-                                theme::border_default()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.replace_bar_open = !this.replace_bar_open;
-                                cx.notify();
-                            }))
-                            .child("Replace"),
                     )
                     .child(
                         div()
@@ -1506,10 +1685,11 @@ impl EntityInputHandler for TextInputView {
         let local_start = range.start.saturating_sub(*line_start).min(line.text.len());
         let local_end = range.end.saturating_sub(*line_start).min(line.text.len());
         let top = bounds.top() + self.last_line_height * line_idx as f32;
+        let offset_x = if self.multiline { px(0.0) } else { self.scroll_x };
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(local_start), top),
+            point(bounds.left() - offset_x + line.x_for_index(local_start), top),
             point(
-                bounds.left() + line.x_for_index(local_end),
+                bounds.left() - offset_x + line.x_for_index(local_end),
                 top + self.last_line_height,
             ),
         ))
@@ -1546,7 +1726,12 @@ impl EntityInputHandler for TextInputView {
         };
         let clamped_idx = line_idx.min(self.last_lines.len() - 1);
         let (line_start, line) = &self.last_lines[clamped_idx];
-        let utf8_index = line_start + line.closest_index_for_x(local_point.x);
+        let x_offset = if self.multiline {
+            local_point.x
+        } else {
+            local_point.x + self.scroll_x
+        };
+        let utf8_index = line_start + line.closest_index_for_x(x_offset);
         Some(self.offset_to_utf16(utf8_index.min(self.content.len())))
     }
 }
@@ -1563,6 +1748,8 @@ struct PrepaintState {
     var_highlights: Vec<PaintQuad>,
     match_highlights: Vec<PaintQuad>,
     line_height: Pixels,
+    scroll_x: Pixels,
+    multiline: bool,
 }
 
 impl Element for TextElement {
@@ -1626,6 +1813,7 @@ impl Element for TextElement {
             Vec::new()
         };
         let font_size_px = input.font_size_px;
+        let mut scroll_x = if multiline { px(0.0) } else { input.scroll_x };
         let find_matches = if input.find_bar_open {
             input.find_matches.clone()
         } else {
@@ -1728,6 +1916,15 @@ impl Element for TextElement {
                         ..base_run.clone()
                     })
                     .collect()
+            } else if !is_placeholder && code_mode == CodeMode::JavaScript && !slice.is_empty() {
+                code_editor::tokenize_js_line(slice)
+                    .into_iter()
+                    .map(|span| TextRun {
+                        len: span.range.len(),
+                        color: theme::syntax_color(span.kind).into(),
+                        ..base_run.clone()
+                    })
+                    .collect()
             } else if !var_spans.is_empty() {
                 let mut built = Vec::new();
                 let mut pos = 0;
@@ -1767,6 +1964,28 @@ impl Element for TextElement {
                 .shape_line(SharedString::from(slice.to_string()), font_size, &runs, None);
             let top = bounds.top() + line_height * idx as f32;
 
+            if !multiline {
+                let visible_width = bounds.size.width;
+                let cursor_x = if is_placeholder {
+                    px(0.0)
+                } else {
+                    shaped.x_for_index(cursor)
+                };
+                if visible_width > px(0.0) {
+                    let pad = px(4.0);
+                    if cursor_x < scroll_x {
+                        scroll_x = (cursor_x - pad).max(px(0.0));
+                    } else if cursor_x + px(2.0) > scroll_x + visible_width {
+                        scroll_x = (cursor_x + px(2.0) + pad - visible_width).max(px(0.0));
+                    }
+                    let max_scroll = (shaped.width + px(4.0) - visible_width).max(px(0.0));
+                    scroll_x = scroll_x.min(max_scroll);
+                } else {
+                    scroll_x = px(0.0);
+                }
+            }
+            let draw_left = bounds.left() - scroll_x;
+
             for span in &var_spans {
                 let is_defined = known_variables.iter().any(|v| v.key == span.name);
                 let bg = if is_defined {
@@ -1776,9 +1995,9 @@ impl Element for TextElement {
                 };
                 var_highlights.push(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + shaped.x_for_index(span.range.start), top),
+                        point(draw_left + shaped.x_for_index(span.range.start), top),
                         point(
-                            bounds.left() + shaped.x_for_index(span.range.end),
+                            draw_left + shaped.x_for_index(span.range.end),
                             top + line_height,
                         ),
                     ),
@@ -1797,8 +2016,8 @@ impl Element for TextElement {
                     };
                     match_highlights.push(fill(
                         Bounds::from_corners(
-                            point(bounds.left() + shaped.x_for_index(s), top),
-                            point(bounds.left() + shaped.x_for_index(e), top + line_height),
+                            point(draw_left + shaped.x_for_index(s), top),
+                            point(draw_left + shaped.x_for_index(e), top + line_height),
                         ),
                         bg,
                     ));
@@ -1813,9 +2032,9 @@ impl Element for TextElement {
                 let f_end = (field.end.saturating_sub(start)).min(slice.len());
                 highlights.push(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + shaped.x_for_index(f_start), top),
+                        point(draw_left + shaped.x_for_index(f_start), top),
                         point(
-                            bounds.left() + shaped.x_for_index(f_end),
+                            draw_left + shaped.x_for_index(f_end),
                             top + line_height,
                         ),
                     ),
@@ -1828,7 +2047,7 @@ impl Element for TextElement {
                     if idx == 0 {
                         cursor_quad = Some(fill(
                             Bounds::new(
-                                point(bounds.left(), top),
+                                point(draw_left, top),
                                 size(px(1.5), line_height),
                             ),
                             theme::border_focused(),
@@ -1838,7 +2057,7 @@ impl Element for TextElement {
                     let cursor_pos = shaped.x_for_index(cursor - start);
                     cursor_quad = Some(fill(
                         Bounds::new(
-                            point(bounds.left() + cursor_pos, top),
+                            point(draw_left + cursor_pos, top),
                             size(px(1.5), line_height),
                         ),
                         theme::border_focused(),
@@ -1852,9 +2071,9 @@ impl Element for TextElement {
                 let sel_end = (selected_range.end.saturating_sub(start)).min(slice.len());
                 selections.push(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + shaped.x_for_index(sel_start), top),
+                        point(draw_left + shaped.x_for_index(sel_start), top),
                         point(
-                            bounds.left() + shaped.x_for_index(sel_end),
+                            draw_left + shaped.x_for_index(sel_end),
                             top + line_height,
                         ),
                     ),
@@ -1866,7 +2085,7 @@ impl Element for TextElement {
                 && slice.is_empty()
             {
                 selections.push(fill(
-                    Bounds::new(point(bounds.left(), top), size(px(6.0), line_height)),
+                    Bounds::new(point(draw_left, top), size(px(6.0), line_height)),
                     theme::selection_bg(),
                 ));
             }
@@ -1882,6 +2101,8 @@ impl Element for TextElement {
             var_highlights,
             match_highlights,
             line_height,
+            scroll_x,
+            multiline,
         }
     }
 
@@ -1901,42 +2122,54 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        for match_hl in prepaint.match_highlights.drain(..) {
-            window.paint_quad(match_hl);
-        }
-        for var_hl in prepaint.var_highlights.drain(..) {
-            window.paint_quad(var_hl);
-        }
-        if focus_handle.is_focused(window) {
-            for highlight in prepaint.highlights.drain(..) {
-                window.paint_quad(highlight);
-            }
-        } else {
-            prepaint.highlights.clear();
-        }
-        for selection in prepaint.selections.drain(..) {
-            window.paint_quad(selection);
-        }
         let lines = std::mem::take(&mut prepaint.lines);
-        for (idx, (_, line)) in lines.iter().enumerate() {
-            let origin = point(
-                bounds.left(),
-                bounds.top() + prepaint.line_height * idx as f32,
-            );
-            line.paint(origin, prepaint.line_height, TextAlign::Left, None, window, cx)
-                .ok();
-        }
+        let line_height = prepaint.line_height;
+        let scroll_x = prepaint.scroll_x;
+        let is_focused = focus_handle.is_focused(window);
+        let mut paint_inner = |window: &mut Window| {
+            for match_hl in prepaint.match_highlights.drain(..) {
+                window.paint_quad(match_hl);
+            }
+            for var_hl in prepaint.var_highlights.drain(..) {
+                window.paint_quad(var_hl);
+            }
+            if is_focused {
+                for highlight in prepaint.highlights.drain(..) {
+                    window.paint_quad(highlight);
+                }
+            } else {
+                prepaint.highlights.clear();
+            }
+            for selection in prepaint.selections.drain(..) {
+                window.paint_quad(selection);
+            }
+            for (idx, (_, line)) in lines.iter().enumerate() {
+                let origin = point(
+                    bounds.left() - scroll_x,
+                    bounds.top() + line_height * idx as f32,
+                );
+                line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                    .ok();
+            }
+            if is_focused
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        };
 
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
+        if prepaint.multiline {
+            paint_inner(window);
+        } else {
+            let mask = ContentMask { bounds };
+            window.with_content_mask(Some(mask), paint_inner);
         }
 
         self.input.update(cx, |input, _cx| {
             input.last_lines = lines;
             input.last_bounds = Some(bounds);
-            input.last_line_height = prepaint.line_height;
+            input.last_line_height = line_height;
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -2056,6 +2289,7 @@ impl Render for TextInputView {
                 .child(div().flex_1().min_w_0().child(TextElement { input: cx.entity() }));
 
             let mut wrapper = base
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .h_full()
@@ -2065,7 +2299,82 @@ impl Render for TextInputView {
             if self.find_bar_open {
                 wrapper = wrapper.child(self.render_find_bar(cx));
             }
-            wrapper.child(editor_scroll)
+            wrapper = wrapper.child(editor_scroll);
+            if is_focused
+                && let Some((items, range)) = self.js_autocomplete_matches()
+            {
+                let line_idx =
+                    find_line_index(&line_ranges(&self.content), self.cursor_offset());
+                let popup_top = ((line_idx + 1) as f32 * line_height_px + 12.0).min(180.0);
+                let selected_idx = self.autocomplete_index.min(items.len() - 1);
+                let entity_id = cx.entity_id();
+                let mut popup = div()
+                    .id(("js-autocomplete", entity_id))
+                    .absolute()
+                    .top(px(popup_top))
+                    .left(px(52.0))
+                    .w(px(340.0))
+                    .max_h(px(210.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .p(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(theme::bg_surface())
+                    .border_1()
+                    .border_color(theme::border_default())
+                    .shadow_lg();
+                for (idx, item) in items.into_iter().enumerate() {
+                    let is_selected = idx == selected_idx;
+                    let r = range.clone();
+                    popup = popup.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "js-sugg-{entity_id}-{idx}-{}",
+                                item.label
+                            )))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                theme::bg_elevated()
+                            } else {
+                                theme::bg_surface()
+                            })
+                            .hover(|s| s.bg(theme::bg_elevated()))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_js_completion(r.clone(), item, window, cx);
+                                    this.focus_handle.focus(window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::mono_font())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(item.label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(item.detail),
+                            ),
+                    );
+                }
+                wrapper = wrapper.child(deferred(popup).with_priority(10));
+            }
+            wrapper
         } else {
             let (height, pad_x) = if self.compact {
                 (rems(1.875), px(8.0))
@@ -2294,8 +2603,81 @@ mod tests {
             view.down(&Down, window, cx);
             view.submit(&Submit, window, cx);
             assert_eq!(view.text(), "{{API_URL}}");
+
+            view.move_to(6, window, cx);
+            view.tab(&Tab, window, cx);
+            assert_eq!(view.text(), "{{API_HOST}}");
+
+            view.move_to(6, window, cx);
+            view.down(&Down, window, cx);
+            view.tab(&Tab, window, cx);
+            assert_eq!(view.text(), "{{API_URL}}");
         });
 
         assert!(!*submitted.lock().unwrap());
+    }
+
+    #[gpui::test]
+    async fn tab_navigation_emits_tab_events_without_breaking_arrows(cx: &mut TestAppContext) {
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| {
+                        let mut input = TextInputView::new_compact("Key", cx);
+                        input.enable_tab_navigation(cx);
+                        input
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let input = window.root(&mut vcx).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_ref = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&input, move |_, event, _| {
+                events_ref.lock().unwrap().push(event.clone());
+            })
+        });
+
+        input.update_in(&mut vcx, |view, window, cx| {
+            view.set_text("abc", cx);
+            view.left(&Left, window, cx);
+            assert_eq!(view.cursor_offset(), 2);
+            view.right(&Right, window, cx);
+            assert_eq!(view.cursor_offset(), 3);
+            view.tab(&Tab, window, cx);
+            view.backtab(&Backtab, window, cx);
+        });
+
+        let captured = events.lock().unwrap().clone();
+        assert_eq!(captured, vec![TextInputEvent::TabNext, TextInputEvent::TabPrev]);
+    }
+
+    #[gpui::test]
+    async fn js_script_autocomplete_suggests_and_inserts_on_tab(cx: &mut TestAppContext) {
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| TextInputView::new_code("Script", CodeMode::JavaScript, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let input = window.root(&mut vcx).unwrap();
+
+        input.update_in(&mut vcx, |view, window, cx| {
+            view.set_text("pm.glob", cx);
+            let suggestions = view.active_js_completions().unwrap();
+            assert!(suggestions.contains(&"pm.globals.get"));
+            view.tab(&Tab, window, cx);
+            assert_eq!(view.text(), "pm.globals.get('')");
+            assert_eq!(view.cursor_offset(), 16);
+
+            view.set_text("const x = 'pm.glob", cx);
+            assert!(view.active_js_completions().is_none());
+        });
     }
 }

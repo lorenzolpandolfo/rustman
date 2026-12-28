@@ -16,6 +16,7 @@ use crate::state::history::HistoryState;
 use crate::state::request::{RequestState, RequestStateEvent};
 use crate::state::runner::{RunnerEvent, RunnerState};
 use crate::state::tabs::{TabKind, TabsState};
+use crate::state::updater::{UpdateStatus, UpdaterState};
 use crate::state::variables::VariablesState;
 use crate::views::collection_overview::{CollectionOverviewEvent, CollectionOverviewView};
 use crate::views::collection_vars_panel::{CollectionVarsPanelEvent, CollectionVarsPanelView};
@@ -23,18 +24,20 @@ use crate::views::curl_import_modal::{
     ConfirmCurlImport, CurlImportModalEvent, CurlImportModalView,
 };
 use crate::views::history_detail::{HistoryDetailEvent, HistoryDetailView};
-use crate::views::request_editor::RequestEditorView;
+use crate::views::request_editor::{RequestEditorEvent, RequestEditorView, RequestLayoutMode};
 use crate::views::request_tabs::{RequestTabsEvent, RequestTabsView};
 use crate::views::response_panel::{ResponsePanelEvent, ResponsePanelView};
 use crate::views::runner_view::{RunnerView, RunnerViewEvent};
 use crate::views::sidebar::{SidebarContextTarget, SidebarEvent, SidebarView};
-use crate::views::variables_modal::{VariablesModalEvent, VariablesModalView};
+use crate::views::variables_modal::{
+    ConfirmVariablesModal, VariablesModalEvent, VariablesModalView,
+};
 
 const DEFAULT_EDITOR_HEIGHT: f32 = 260.0;
 const MIN_EDITOR_HEIGHT: f32 = 120.0;
 const MAX_EDITOR_HEIGHT: f32 = 620.0;
 const DEFAULT_SIDEBAR_WIDTH: f32 = 260.0;
-const MIN_SIDEBAR_WIDTH: f32 = 180.0;
+const MIN_SIDEBAR_WIDTH: f32 = 240.0;
 const MAX_SIDEBAR_WIDTH: f32 = 520.0;
 const DEFAULT_UI_REM_SIZE: f32 = 16.0;
 const MIN_UI_REM_SIZE: f32 = 11.0;
@@ -58,15 +61,23 @@ actions!(
         PrevTab,
         GlobalZoomIn,
         GlobalZoomOut,
-        GlobalZoomReset
+        GlobalZoomReset,
+        ConfirmDeleteModal,
+        ToggleVariablesShortcut,
+        CloseVarsPanelShortcut,
+        WorkspaceUndo,
+        WorkspaceRedo
     ]
 );
 
 pub fn register_workspace_key_bindings(cx: &mut App) {
     let mut bindings = vec![
-        KeyBinding::new("escape", CloseModal, None),
+        KeyBinding::new("escape", CloseModal, Some("MainView")),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("enter", ConfirmDeleteModal, Some("ConfirmDeleteModal")),
+        KeyBinding::new("enter", ConfirmDeleteModal, Some("MainView")),
+        KeyBinding::new("enter", ConfirmVariablesModal, Some("VariablesModal")),
     ];
 
     #[cfg(target_os = "macos")]
@@ -78,7 +89,7 @@ pub fn register_workspace_key_bindings(cx: &mut App) {
         KeyBinding::new("cmd-d", DuplicateActiveRequest, None),
         KeyBinding::new("cmd-backspace", DeleteActiveRequest, None),
         KeyBinding::new("ctrl-delete", DeleteActiveRequest, None),
-        KeyBinding::new("cmd-f", FocusSidebarSearch, None),
+        KeyBinding::new("cmd-f", FocusSidebarSearch, Some("MainView")),
         KeyBinding::new("cmd-w", CloseActiveTab, None),
         KeyBinding::new("cmd-=", GlobalZoomIn, None),
         KeyBinding::new("cmd-+", GlobalZoomIn, None),
@@ -87,6 +98,11 @@ pub fn register_workspace_key_bindings(cx: &mut App) {
         KeyBinding::new("cmd-0", GlobalZoomReset, None),
         KeyBinding::new("cmd-enter", SendRequest, None),
         KeyBinding::new("cmd-enter", ConfirmCurlImport, Some("CurlImportModal")),
+        KeyBinding::new("cmd-v", ToggleVariablesShortcut, Some("MainView")),
+        KeyBinding::new("cmd-shift-v", CloseVarsPanelShortcut, None),
+        KeyBinding::new("cmd-z", WorkspaceUndo, Some("MainView")),
+        KeyBinding::new("cmd-y", WorkspaceRedo, Some("MainView")),
+        KeyBinding::new("cmd-shift-z", WorkspaceRedo, Some("MainView")),
     ]);
 
     #[cfg(not(target_os = "macos"))]
@@ -97,7 +113,7 @@ pub fn register_workspace_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-e", RenameActiveRequest, None),
         KeyBinding::new("ctrl-d", DuplicateActiveRequest, None),
         KeyBinding::new("ctrl-delete", DeleteActiveRequest, None),
-        KeyBinding::new("ctrl-f", FocusSidebarSearch, None),
+        KeyBinding::new("ctrl-f", FocusSidebarSearch, Some("MainView")),
         KeyBinding::new("ctrl-w", CloseActiveTab, None),
         KeyBinding::new("ctrl-=", GlobalZoomIn, None),
         KeyBinding::new("ctrl-+", GlobalZoomIn, None),
@@ -106,6 +122,11 @@ pub fn register_workspace_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-0", GlobalZoomReset, None),
         KeyBinding::new("ctrl-enter", SendRequest, None),
         KeyBinding::new("ctrl-enter", ConfirmCurlImport, Some("CurlImportModal")),
+        KeyBinding::new("ctrl-v", ToggleVariablesShortcut, Some("MainView")),
+        KeyBinding::new("ctrl-shift-v", CloseVarsPanelShortcut, None),
+        KeyBinding::new("ctrl-z", WorkspaceUndo, Some("MainView")),
+        KeyBinding::new("ctrl-y", WorkspaceRedo, Some("MainView")),
+        KeyBinding::new("ctrl-shift-z", WorkspaceRedo, Some("MainView")),
     ]);
 
     cx.bind_keys(bindings);
@@ -155,12 +176,15 @@ fn suggest_filename(name: &str) -> String {
 pub struct MainView {
     focus_handle: FocusHandle,
     center_focus_handle: FocusHandle,
+    confirm_modal_focus: FocusHandle,
+    needs_confirm_modal_focus: bool,
     collections_state: Entity<CollectionsState>,
     history_state: Entity<HistoryState>,
     variables_state: Entity<VariablesState>,
     tabs_state: Entity<TabsState>,
     request_state: Entity<RequestState>,
     runner_state: Entity<RunnerState>,
+    updater_state: Entity<UpdaterState>,
     sidebar: Entity<SidebarView>,
     request_tabs: Entity<RequestTabsView>,
     request_editor: Entity<RequestEditorView>,
@@ -176,8 +200,10 @@ pub struct MainView {
     curl_modal: Option<Entity<CurlImportModalView>>,
     variables_modal: Option<Entity<VariablesModalView>>,
     pending_delete_var: Option<(String, String, String)>,
-    pending_delete_request: Option<(String, String, String)>,
+    pending_delete_request: Option<(Option<String>, String, String)>,
+    pending_delete_collection: Option<(String, String)>,
     needs_center_focus: bool,
+    needs_url_focus: bool,
     last_uncontained_focus: Option<FocusHandle>,
     ui_rem_size: f32,
     sidebar_width: f32,
@@ -209,6 +235,7 @@ impl MainView {
         variables_state: Entity<VariablesState>,
         tabs_state: Entity<TabsState>,
         request_state: Entity<RequestState>,
+        updater_state: Entity<UpdaterState>,
         cx: &mut Context<Self>,
     ) -> Self {
         let sidebar_cols = collections_state.clone();
@@ -220,14 +247,69 @@ impl MainView {
         let req_for_bar = request_state.clone();
         let request_tabs = cx.new(|cx| RequestTabsView::new(tabs_for_bar, req_for_bar, cx));
 
+        let response_state = request_state.clone();
+        let response_panel = cx.new(|cx| ResponsePanelView::new(response_state, cx));
+
         let editor_cols = collections_state.clone();
         let editor_vars = variables_state.clone();
         let editor_req = request_state.clone();
-        let request_editor =
-            cx.new(|cx| RequestEditorView::new(editor_cols, editor_vars, editor_req, cx));
+        let editor_resp = response_panel.clone();
+        let request_editor = cx.new(|cx| {
+            RequestEditorView::new(editor_cols, editor_vars, editor_req, editor_resp, cx)
+        });
+        let editor_obs = cx.observe(&request_editor, |_, _, cx| cx.notify());
+        let editor_sub = cx.subscribe(&request_editor, |this, _, event, cx| match event {
+            RequestEditorEvent::OpenCollectionOverview(col_id) => {
+                this.context_menu = None;
+                this.tab_context_menu = None;
+                this.response_value_context_menu = None;
+                this.close_history_detail(cx);
+                this.close_runner_view(cx);
+                let name = this
+                    .collections_state
+                    .read(cx)
+                    .collection(col_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "Collection".to_string());
+                let req = this.request_state.clone();
+                let cid = col_id.clone();
+                this.tabs_state.update(cx, |tabs, cx| {
+                    tabs.open_collection_tab(cid, name, &req, cx);
+                });
+                this.open_collection_overview(col_id.clone(), cx);
+            }
+        });
 
-        let response_state = request_state.clone();
-        let response_panel = cx.new(|cx| ResponsePanelView::new(response_state, cx));
+        let updater_obs = cx.observe(&updater_state, |_, _, cx| cx.notify());
+        let hist_obs = cx.observe(&history_state, |this, hist, cx| {
+            let existing_ids: std::collections::HashSet<String> = hist
+                .read(cx)
+                .entries()
+                .iter()
+                .map(|e| e.id.clone())
+                .collect();
+            let req = this.request_state.clone();
+            let stale_ids: Vec<String> = this
+                .tabs_state
+                .read(cx)
+                .tabs()
+                .iter()
+                .filter_map(|t| match &t.kind {
+                    TabKind::History { entry_id } if !existing_ids.contains(entry_id) => {
+                        Some(entry_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !stale_ids.is_empty() {
+                this.tabs_state.update(cx, |tabs, cx| {
+                    for id in stale_ids {
+                        tabs.close_deleted_history(&id, &req, cx);
+                    }
+                });
+                this.sync_view_with_active_tab(cx);
+            }
+        });
 
         let vars_cols = collections_state.clone();
         let collection_vars_panel = cx.new(|cx| CollectionVarsPanelView::new(vars_cols, cx));
@@ -236,6 +318,9 @@ impl MainView {
                 CollectionVarsPanelEvent::Close => {
                     this.vars_panel_dismissed = true;
                     cx.notify();
+                }
+                CollectionVarsPanelEvent::AddVariable(col_id) => {
+                    this.open_variables_modal_and_add_for_collection(col_id.clone(), cx);
                 }
                 CollectionVarsPanelEvent::RequestDeleteVariable {
                     collection_id,
@@ -365,6 +450,18 @@ impl MainView {
                 this.context_menu = None;
                 this.tab_context_menu = None;
                 this.response_value_context_menu = None;
+                let is_already_open = this.runner_view.is_none()
+                    && this.history_detail.is_none()
+                    && this
+                        .active_overview
+                        .as_ref()
+                        .is_some_and(|ov| ov.read(cx).collection_id() == col_id);
+                if is_already_open {
+                    this.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.toggle_collapse(col_id.clone(), cx);
+                    });
+                    return;
+                }
                 this.close_history_detail(cx);
                 this.close_runner_view(cx);
                 let name = this
@@ -383,6 +480,8 @@ impl MainView {
             SidebarEvent::OpenSavedRequest {
                 collection_id,
                 request,
+                pin,
+                focus_url,
             } => {
                 this.context_menu = None;
                 this.tab_context_menu = None;
@@ -395,7 +494,13 @@ impl MainView {
                 let saved = request.clone();
                 this.tabs_state.update(cx, |tabs, cx| {
                     tabs.open_saved_request(cid, &saved, &req_state, cx);
+                    if *pin {
+                        tabs.pin_active_tab(cx);
+                    }
                 });
+                if *focus_url {
+                    this.needs_url_focus = true;
+                }
                 cx.notify();
             }
             SidebarEvent::SelectHistoryEntry(entry_id) => {
@@ -403,7 +508,7 @@ impl MainView {
                 this.tab_context_menu = None;
                 this.response_value_context_menu = None;
                 this.close_runner_view(cx);
-                this.open_history_detail(entry_id.clone(), cx);
+                this.open_history_tab_for_entry(entry_id.clone(), cx);
             }
             SidebarEvent::PromptImportCollection => {
                 this.context_menu = None;
@@ -452,10 +557,10 @@ impl MainView {
                 let ids = request_ids.clone();
                 let cid = new_collection_id.clone();
                 this.tabs_state.update(cx, |tabs, cx| {
-                    tabs.sync_moved_requests(&ids, &cid, cx);
+                    tabs.sync_moved_requests(&ids, cid.as_deref(), cx);
                 });
                 this.request_state.update(cx, |req, cx| {
-                    req.sync_moved_collection(&ids, &cid, cx);
+                    req.sync_moved_collection(&ids, cid.as_deref(), cx);
                 });
                 this.sync_collection_vars_panel(cx);
                 cx.notify();
@@ -499,12 +604,15 @@ impl MainView {
         Self {
             focus_handle: cx.focus_handle(),
             center_focus_handle: cx.focus_handle(),
+            confirm_modal_focus: cx.focus_handle(),
+            needs_confirm_modal_focus: false,
             collections_state,
             history_state,
             variables_state,
             tabs_state,
             request_state,
             runner_state,
+            updater_state,
             sidebar,
             request_tabs,
             request_editor,
@@ -521,7 +629,9 @@ impl MainView {
             variables_modal: None,
             pending_delete_var: None,
             pending_delete_request: None,
+            pending_delete_collection: None,
             needs_center_focus: false,
+            needs_url_focus: false,
             last_uncontained_focus: None,
             ui_rem_size: DEFAULT_UI_REM_SIZE,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -539,9 +649,13 @@ impl MainView {
                 tabs_sub,
                 resp_sub,
                 vars_panel_sub,
+                editor_obs,
+                editor_sub,
                 cols_obs,
                 req_obs,
                 tabs_obs,
+                updater_obs,
+                hist_obs,
             ],
             _modal_subscription: None,
             _vars_modal_subscription: None,
@@ -558,13 +672,19 @@ impl MainView {
         if self.runner_view.is_some() || self.history_detail.is_some() {
             return None;
         }
-        if self.tabs_state.read(cx).tabs().is_empty() {
-            return None;
+        match self.tabs_state.read(cx).active_tab() {
+            Some(tab) => match &tab.kind {
+                TabKind::Collection { collection_id } => Some(collection_id.clone()),
+                TabKind::Request => tab.collection_id.clone().or_else(|| {
+                    self.request_state
+                        .read(cx)
+                        .active_collection_id()
+                        .map(ToOwned::to_owned)
+                }),
+                TabKind::History { .. } => None,
+            },
+            None => None,
         }
-        self.request_state
-            .read(cx)
-            .active_collection_id()
-            .map(ToOwned::to_owned)
     }
 
     fn sync_collection_vars_panel(&mut self, cx: &mut Context<Self>) {
@@ -590,6 +710,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_col = self.active_collection_id_for_vars(cx);
         self.context_menu = None;
         self.tab_context_menu = None;
         self.response_value_context_menu = None;
@@ -599,7 +720,7 @@ impl MainView {
         self.close_runner_view(cx);
         let req = self.request_state.clone();
         self.tabs_state
-            .update(cx, |tabs, cx| tabs.open_new_tab(&req, cx));
+            .update(cx, |tabs, cx| tabs.open_new_tab_in_collection(target_col, &req, cx));
         self.sync_collection_vars_panel(cx);
         self.request_editor.update(cx, |editor, cx| {
             editor.focus_url_input(window, cx);
@@ -607,20 +728,50 @@ impl MainView {
         cx.notify();
     }
 
+    fn open_history_tab_for_entry(&mut self, entry_id: String, cx: &mut Context<Self>) {
+        let (method, label) = self
+            .history_state
+            .read(cx)
+            .entries()
+            .iter()
+            .find(|e| e.id == entry_id)
+            .map(|e| {
+                let name = if e.request_name.trim().is_empty() {
+                    e.url.clone()
+                } else {
+                    e.request_name.clone()
+                };
+                (e.method, name)
+            })
+            .unwrap_or((crate::models::http::HttpMethod::Get, "History".to_string()));
+        let req = self.request_state.clone();
+        self.tabs_state.update(cx, |tabs, cx| {
+            tabs.open_history_tab(entry_id.clone(), method, label, &req, cx);
+        });
+        self.sync_view_with_active_tab(cx);
+    }
+
     fn sync_view_with_active_tab(&mut self, cx: &mut Context<Self>) {
-        let collection_id = self
+        let active_kind = self
             .tabs_state
             .read(cx)
             .active_tab()
-            .and_then(|tab| match &tab.kind {
-                TabKind::Collection { collection_id } => Some(collection_id.clone()),
-                TabKind::Request => None,
-            });
-        if let Some(cid) = collection_id {
-            self.open_collection_overview(cid, cx);
-        } else {
-            self.active_overview = None;
-            self._overview_subscription = None;
+            .map(|tab| tab.kind.clone());
+        match active_kind {
+            Some(TabKind::Collection { collection_id }) => {
+                self.close_history_detail(cx);
+                self.open_collection_overview(collection_id, cx);
+            }
+            Some(TabKind::History { entry_id }) => {
+                self.active_overview = None;
+                self._overview_subscription = None;
+                self.open_history_detail(entry_id, cx);
+            }
+            Some(TabKind::Request) | None => {
+                self.active_overview = None;
+                self._overview_subscription = None;
+                self.close_history_detail(cx);
+            }
         }
         self.sync_collection_vars_panel(cx);
     }
@@ -702,7 +853,10 @@ impl MainView {
                     cx.notify();
                 }
                 HistoryDetailEvent::Closed => {
-                    this.close_history_detail(cx);
+                    let req = this.request_state.clone();
+                    this.tabs_state
+                        .update(cx, |tabs, cx| tabs.close_active_tab(&req, cx));
+                    this.sync_view_with_active_tab(cx);
                     cx.notify();
                 }
             });
@@ -742,13 +896,17 @@ impl MainView {
         self.tab_context_menu = None;
         self.response_value_context_menu = None;
         if self.variables_modal.is_some() {
+            self.variables_modal = None;
+            self._vars_modal_subscription = None;
+            self.needs_center_focus = true;
+            cx.notify();
             return;
         }
-        let active_col = self
-            .request_state
-            .read(cx)
-            .active_collection_id()
-            .map(ToOwned::to_owned);
+        if self.curl_modal.is_some() {
+            self.curl_modal = None;
+            self._modal_subscription = None;
+        }
+        let active_col = self.active_collection_id_for_vars(cx);
         let vars = self.variables_state.clone();
         let cols = self.collections_state.clone();
         let modal = cx.new(|cx| VariablesModalView::new(vars, cols, active_col, cx));
@@ -765,12 +923,56 @@ impl MainView {
         cx.notify();
     }
 
+    fn open_variables_modal_and_add_for_collection(
+        &mut self,
+        collection_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.tab_context_menu = None;
+        self.response_value_context_menu = None;
+        if self.curl_modal.is_some() {
+            self.curl_modal = None;
+            self._modal_subscription = None;
+        }
+        if let Some(modal) = &self.variables_modal {
+            modal.update(cx, |m, cx| {
+                m.select_collection_and_add_variable(collection_id, cx);
+            });
+            cx.notify();
+            return;
+        }
+        let vars = self.variables_state.clone();
+        let cols = self.collections_state.clone();
+        let modal = cx.new(|cx| VariablesModalView::new(vars, cols, Some(collection_id), cx));
+        let sub = cx.subscribe(&modal, |this, _, event, cx| match event {
+            VariablesModalEvent::Closed => {
+                this.variables_modal = None;
+                this._vars_modal_subscription = None;
+                this.needs_center_focus = true;
+                cx.notify();
+            }
+        });
+        modal.update(cx, |m, cx| m.add_variable(cx));
+        self.variables_modal = Some(modal);
+        self._vars_modal_subscription = Some(sub);
+        cx.notify();
+    }
+
     fn open_curl_import(&mut self, _: &OpenCurlImport, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.tab_context_menu = None;
         self.response_value_context_menu = None;
         if self.curl_modal.is_some() {
+            self.curl_modal = None;
+            self._modal_subscription = None;
+            self.needs_center_focus = true;
+            cx.notify();
             return;
+        }
+        if self.variables_modal.is_some() {
+            self.variables_modal = None;
+            self._vars_modal_subscription = None;
         }
         let cols = self.collections_state.clone();
         let state = self.request_state.clone();
@@ -845,13 +1047,14 @@ impl MainView {
     fn delete_active_request(
         &mut self,
         _: &DeleteActiveRequest,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.curl_modal.is_some()
             || self.variables_modal.is_some()
             || self.pending_delete_var.is_some()
             || self.pending_delete_request.is_some()
+            || self.pending_delete_collection.is_some()
             || self.active_overview.is_some()
             || self.history_detail.is_some()
             || self.runner_view.is_some()
@@ -867,11 +1070,13 @@ impl MainView {
                 req.request_name().to_string(),
             )
         };
-        if let (Some(cid), Some(rid)) = (col_id, req_id) {
+        if let Some(rid) = req_id {
             self.context_menu = None;
             self.tab_context_menu = None;
             self.response_value_context_menu = None;
-            self.pending_delete_request = Some((cid, rid, req_name));
+            self.pending_delete_request = Some((col_id, rid, req_name));
+            self.needs_confirm_modal_focus = true;
+            window.focus(&self.confirm_modal_focus, cx);
             cx.notify();
         }
     }
@@ -911,6 +1116,9 @@ impl MainView {
             changed = true;
         }
         if self.pending_delete_request.take().is_some() {
+            changed = true;
+        }
+        if self.pending_delete_collection.take().is_some() {
             changed = true;
         }
         if self.curl_modal.is_some() {
@@ -978,10 +1186,134 @@ impl MainView {
     }
 
     fn save_request(&mut self, _: &SaveRequest, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_overview.is_some()
+            || self.history_detail.is_some()
+            || self.runner_view.is_some()
+            || self.curl_modal.is_some()
+            || self.variables_modal.is_some()
+            || self.pending_delete_var.is_some()
+            || self.pending_delete_request.is_some()
+            || self.pending_delete_collection.is_some()
+            || self
+                .tabs_state
+                .read(cx)
+                .active_tab()
+                .is_none_or(|tab| tab.kind != TabKind::Request)
+        {
+            return;
+        }
         let req_state = self.request_state.clone();
         self.collections_state.update(cx, |cols, cx| {
             cols.save_current_request(&req_state, cx);
         });
+        self.request_editor.update(cx, |editor, cx| {
+            editor.mark_saved_feedback(cx);
+        });
+    }
+
+    fn reconcile_after_tree_undo_redo(&mut self, cx: &mut Context<Self>) {
+        let cols_ref = self.collections_state.read(cx).clone_lookup_table();
+        self.tabs_state.update(cx, |tabs, cx| {
+            tabs.reconcile_request_collections(|rid| cols_ref.get(rid).cloned(), cx);
+        });
+        let active_req_id = self
+            .request_state
+            .read(cx)
+            .active_request_id()
+            .map(ToOwned::to_owned);
+        if let Some(rid) = active_req_id
+            && let Some(new_cid) = cols_ref.get(&rid).cloned()
+        {
+            self.request_state.update(cx, |req, cx| {
+                req.sync_moved_collection(&[rid], new_cid.as_deref(), cx);
+            });
+        }
+        self.sync_collection_vars_panel(cx);
+        cx.notify();
+    }
+
+    fn workspace_undo(&mut self, _: &WorkspaceUndo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.collections_state.update(cx, |cols, cx| cols.undo_tree(cx)) {
+            self.reconcile_after_tree_undo_redo(cx);
+        }
+    }
+
+    fn workspace_redo(&mut self, _: &WorkspaceRedo, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.collections_state.update(cx, |cols, cx| cols.redo_tree(cx)) {
+            self.reconcile_after_tree_undo_redo(cx);
+        }
+    }
+
+    fn execute_pending_delete_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some((col_id, req_id, _)) = self.pending_delete_request.take() {
+            self.sidebar.update(cx, |s, cx| {
+                s.delete_node_item(col_id, req_id, cx);
+            });
+            self.needs_center_focus = true;
+            cx.notify();
+            true
+        } else if let Some((col_id, _)) = self.pending_delete_collection.take() {
+            if self
+                .active_overview
+                .as_ref()
+                .is_some_and(|ov| ov.read(cx).collection_id() == col_id)
+            {
+                self.active_overview = None;
+                self._overview_subscription = None;
+            }
+            self.sidebar.update(cx, |s, cx| {
+                s.delete_collection_item(col_id, cx);
+            });
+            self.needs_center_focus = true;
+            cx.notify();
+            true
+        } else if let Some((col_id, var_id, _)) = self.pending_delete_var.take() {
+            self.collections_state.update(cx, |cols, cx| {
+                cols.remove_collection_variable(&col_id, &var_id, cx);
+            });
+            self.needs_center_focus = true;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn confirm_delete_modal(
+        &mut self,
+        _: &ConfirmDeleteModal,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.execute_pending_delete_modal(cx) {
+            cx.propagate();
+        }
+    }
+
+    fn toggle_variables_shortcut(
+        &mut self,
+        _: &ToggleVariablesShortcut,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_collection_var_count(cx) > 0 && self.vars_panel_dismissed {
+            self.vars_panel_dismissed = false;
+            cx.notify();
+        } else {
+            self.open_variables_modal(cx);
+        }
+    }
+
+    fn close_vars_panel_shortcut(
+        &mut self,
+        _: &CloseVarsPanelShortcut,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vars_panel_dismissed {
+            self.vars_panel_dismissed = true;
+            cx.notify();
+        }
     }
 
     fn rename_active_request(
@@ -1008,7 +1340,7 @@ impl MainView {
                 req.active_request_id().map(ToOwned::to_owned),
             )
         };
-        if let (Some(col_id), Some(req_id)) = (col_id, req_id) {
+        if let Some(req_id) = req_id {
             self.sidebar.update(cx, |s, cx| {
                 s.duplicate_and_open_request(col_id, req_id, cx);
             });
@@ -1017,25 +1349,39 @@ impl MainView {
 
     fn copy_saved_request_as_curl(
         &self,
-        collection_id: &str,
+        collection_id: Option<&str>,
         request_id: &str,
         cx: &mut Context<Self>,
     ) {
         let cols = self.collections_state.read(cx);
-        let Some(col) = cols.collection(collection_id) else {
-            return;
-        };
-        let Some(saved) = col.find_request(request_id) else {
-            return;
-        };
         let globals = self.variables_state.read(cx).globals().to_vec();
-        let ancestors = col.ancestor_auths_for_request(request_id);
+        let (saved, col_vars, ancestors) = match collection_id {
+            Some(cid) => {
+                let Some(col) = cols.collection(cid) else {
+                    return;
+                };
+                let Some(req) = col.find_request(request_id) else {
+                    return;
+                };
+                (
+                    req.clone(),
+                    col.variables.clone(),
+                    col.ancestor_auths_for_request(request_id),
+                )
+            }
+            None => {
+                let Some(req) = cols.root_request(request_id) else {
+                    return;
+                };
+                (req.clone(), Vec::new(), Vec::new())
+            }
+        };
         let raw = variables::build_raw_request(&saved.request);
         let resolved = variables::finalize_request_for_send(
             &raw,
             &saved.request.auth,
             &globals,
-            &col.variables,
+            &col_vars,
             &ancestors,
         );
         cx.write_to_clipboard(ClipboardItem::new_string(curl::generate_curl(&resolved)));
@@ -1063,7 +1409,7 @@ impl MainView {
 
     fn prompt_export_request(
         &self,
-        collection_id: String,
+        collection_id: Option<String>,
         request_id: String,
         name: String,
         cx: &mut Context<Self>,
@@ -1074,8 +1420,9 @@ impl MainView {
         let cols = self.collections_state.clone();
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
-                cols.update(cx, |c, cx| {
-                    c.export_request_to_path(&collection_id, &request_id, path, cx);
+                cols.update(cx, |c, cx| match &collection_id {
+                    Some(cid) => c.export_request_to_path(cid, &request_id, path, cx),
+                    None => c.export_root_request_to_path(&request_id, path, cx),
                 });
             }
         })
@@ -1199,6 +1546,7 @@ impl MainView {
             .id("response-value-context-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1295,6 +1643,7 @@ impl MainView {
             .id("tab-context-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.tab_context_menu = None;
                 cx.notify();
@@ -1317,7 +1666,7 @@ impl MainView {
         let menu_height = match &target {
             SidebarContextTarget::Request { .. } => 240.0,
             SidebarContextTarget::Folder { .. } => 212.0,
-            SidebarContextTarget::Collection { .. } => 240.0,
+            SidebarContextTarget::Collection { .. } => 268.0,
             SidebarContextTarget::HistoryEntry { .. } => 82.0,
         };
         let clamped = clamp_menu_position(position, 230.0, menu_height, viewport);
@@ -1364,7 +1713,7 @@ impl MainView {
                         None,
                         false,
                         move |this, _, cx| {
-                            this.copy_saved_request_as_curl(&c_curl, &r_curl, cx);
+                            this.copy_saved_request_as_curl(c_curl.as_deref(), &r_curl, cx);
                         },
                         cx,
                     ))
@@ -1409,17 +1758,20 @@ impl MainView {
                             this.prompt_export_request(c3.clone(), r3.clone(), n3.clone(), cx);
                         },
                         cx,
-                    ))
-                    .child(self.menu_item(
+                    ));
+                if let Some(col_id) = c4 {
+                    card = card.child(self.menu_item(
                         "ctx-req-export-col",
                         "Export Collection (JSON)",
                         None,
                         false,
                         move |this, _, cx| {
-                            this.prompt_export_collection(c4.clone(), n4.clone(), cx);
+                            this.prompt_export_collection(col_id.clone(), n4.clone(), cx);
                         },
                         cx,
-                    ))
+                    ));
+                }
+                card = card
                     .child(divider())
                     .child(self.menu_item(
                         "ctx-req-delete",
@@ -1494,7 +1846,7 @@ impl MainView {
                         move |this, window, cx| {
                             this.sidebar.update(cx, |s, cx| {
                                 s.start_rename_target(
-                                    c3.clone(),
+                                    Some(c3.clone()),
                                     Some(f3.clone()),
                                     n3.clone(),
                                     window,
@@ -1523,7 +1875,7 @@ impl MainView {
                         true,
                         move |this, _, cx| {
                             this.sidebar.update(cx, |s, cx| {
-                                s.delete_node_item(c5.clone(), f5.clone(), cx);
+                                s.delete_node_item(Some(c5.clone()), f5.clone(), cx);
                             });
                         },
                         cx,
@@ -1534,6 +1886,7 @@ impl MainView {
                 name,
             } => {
                 let c0 = collection_id.clone();
+                let c_fold_check = collection_id.clone();
                 let c_run = collection_id.clone();
                 let c1 = collection_id.clone();
                 let c2 = collection_id.clone();
@@ -1603,12 +1956,35 @@ impl MainView {
                         false,
                         move |this, window, cx| {
                             this.sidebar.update(cx, |s, cx| {
-                                s.start_rename_target(c3.clone(), None, n3.clone(), window, cx);
+                                s.start_rename_target(Some(c3.clone()), None, n3.clone(), window, cx);
                             });
                         },
                         cx,
-                    ))
-                    .child(divider())
+                    ));
+                if self.sidebar.read(cx).has_folders(&c_fold_check, cx) {
+                    let should_collapse = self
+                        .sidebar
+                        .read(cx)
+                        .has_any_expanded_folder(&c_fold_check, cx);
+                    let c_fold = c_fold_check.clone();
+                    card = card.child(self.menu_item(
+                        "ctx-col-toggle-folders",
+                        if should_collapse {
+                            "Collapse All Folders"
+                        } else {
+                            "Expand All Folders"
+                        },
+                        None,
+                        false,
+                        move |this, _, cx| {
+                            this.sidebar.update(cx, |s, cx| {
+                                s.set_all_folders_collapsed(&c_fold, should_collapse, cx);
+                            });
+                        },
+                        cx,
+                    ));
+                }
+                card = card.child(divider())
                     .child(self.menu_item(
                         "ctx-col-export",
                         "Export Collection (JSON)",
@@ -1626,16 +2002,9 @@ impl MainView {
                         None,
                         true,
                         move |this, _, cx| {
-                            if this
-                                .active_overview
-                                .as_ref()
-                                .is_some_and(|ov| ov.read(cx).collection_id() == c5)
-                            {
-                                this.active_overview = None;
-                            }
-                            this.sidebar.update(cx, |s, cx| {
-                                s.delete_collection_item(c5.clone(), cx);
-                            });
+                            this.pending_delete_collection = Some((c5.clone(), name.clone()));
+                            this.needs_confirm_modal_focus = true;
+                            cx.notify();
                         },
                         cx,
                     ));
@@ -1650,7 +2019,7 @@ impl MainView {
                         None,
                         false,
                         move |this, _, cx| {
-                            this.open_history_detail(id_inspect.clone(), cx);
+                            this.open_history_tab_for_entry(id_inspect.clone(), cx);
                         },
                         cx,
                     ))
@@ -1661,11 +2030,16 @@ impl MainView {
                         None,
                         true,
                         move |this, _, cx| {
+                            let req = this.request_state.clone();
+                            this.tabs_state.update(cx, |tabs, cx| {
+                                tabs.close_deleted_history(&id_del, &req, cx);
+                            });
                             if this.history_state.read(cx).selected_id() == Some(id_del.as_str()) {
                                 this.close_history_detail(cx);
                             }
                             this.history_state
                                 .update(cx, |h, cx| h.delete_entry(&id_del, cx));
+                            this.sync_view_with_active_tab(cx);
                         },
                         cx,
                     ));
@@ -1676,6 +2050,7 @@ impl MainView {
             .id("context-menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.context_menu = None;
                 cx.notify();
@@ -1869,6 +2244,9 @@ impl MainView {
 
         div()
             .id("delete-var-backdrop")
+            .key_context("ConfirmDeleteModal")
+            .track_focus(&self.confirm_modal_focus)
+            .on_action(cx.listener(Self::confirm_delete_modal))
             .absolute()
             .inset_0()
             .flex()
@@ -1876,6 +2254,7 @@ impl MainView {
             .justify_center()
             .p(px(24.0))
             .bg(theme::modal_backdrop())
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1890,11 +2269,16 @@ impl MainView {
 
     fn render_delete_request_modal(
         &self,
-        collection_id: String,
+        collection_id: Option<String>,
         request_id: String,
         request_name: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let suffix = if collection_id.is_some() {
+            "from this collection?"
+        } else {
+            "from your saved requests?"
+        };
         let card = div()
             .id("delete-req-card")
             .w(px(380.0))
@@ -1931,7 +2315,7 @@ impl MainView {
                             .text_color(theme::text_primary())
                             .child(request_name),
                     )
-                    .child("from this collection?"),
+                    .child(suffix),
             )
             .child(
                 div()
@@ -1989,6 +2373,9 @@ impl MainView {
 
         div()
             .id("delete-req-backdrop")
+            .key_context("ConfirmDeleteModal")
+            .track_focus(&self.confirm_modal_focus)
+            .on_action(cx.listener(Self::confirm_delete_modal))
             .absolute()
             .inset_0()
             .flex()
@@ -1996,6 +2383,7 @@ impl MainView {
             .justify_center()
             .p(px(24.0))
             .bg(theme::modal_backdrop())
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2006,6 +2394,262 @@ impl MainView {
             )
             .child(card)
             .into_any_element()
+    }
+
+    fn render_delete_collection_modal(
+        &self,
+        collection_id: String,
+        collection_name: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = div()
+            .id("delete-col-card")
+            .w(px(380.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .bg(theme::bg_surface())
+            .border_1()
+            .border_color(theme::border_default())
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(theme::text_primary())
+                    .child("Delete Collection"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .child("Delete")
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(collection_name),
+                    )
+                    .child("and all of its requests?"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("delete-col-cancel")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(theme::bg_elevated())
+                            .border_1()
+                            .border_color(theme::border_default())
+                            .text_xs()
+                            .text_color(theme::text_primary())
+                            .hover(|s| s.bg(theme::border_default()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_delete_collection = None;
+                                this.needs_center_focus = true;
+                                cx.notify();
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("delete-col-confirm")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(theme::danger())
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .hover(|s| s.bg(theme::danger_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .active_overview
+                                    .as_ref()
+                                    .is_some_and(|ov| ov.read(cx).collection_id() == collection_id)
+                                {
+                                    this.active_overview = None;
+                                    this._overview_subscription = None;
+                                }
+                                this.sidebar.update(cx, |s, cx| {
+                                    s.delete_collection_item(collection_id.clone(), cx);
+                                });
+                                this.pending_delete_collection = None;
+                                this.needs_center_focus = true;
+                                cx.notify();
+                            }))
+                            .child("Delete"),
+                    ),
+            );
+
+        div()
+            .id("delete-col-backdrop")
+            .key_context("ConfirmDeleteModal")
+            .track_focus(&self.confirm_modal_focus)
+            .on_action(cx.listener(Self::confirm_delete_modal))
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .bg(theme::modal_backdrop())
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pending_delete_collection = None;
+                    this.needs_center_focus = true;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    fn render_update_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let updater = self.updater_state.read(cx);
+        if updater.is_dismissed() {
+            return None;
+        }
+        let current = env!("CARGO_PKG_VERSION");
+        let (title, body, action_el) = match updater.status() {
+            UpdateStatus::Available(release) => (
+                format!("Update available: v{}", release.version),
+                format!("Current version: v{current} ({})", release.asset.name),
+                Some(
+                    div()
+                        .id("update-download-btn")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(theme::accent_primary())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .hover(|s| s.bg(theme::accent_primary_hover()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater_state.update(cx, |u, cx| u.download_update(cx));
+                        }))
+                        .child("Update")
+                        .into_any_element(),
+                ),
+            ),
+            UpdateStatus::Downloading(release) => (
+                format!("Downloading v{}...", release.version),
+                release.asset.name.clone(),
+                None,
+            ),
+            UpdateStatus::Downloaded { release, path } => (
+                format!("Downloaded v{}", release.version),
+                format!("Saved to {}", path.display()),
+                None,
+            ),
+            UpdateStatus::Error { release, message } => (
+                release
+                    .as_ref()
+                    .map(|r| format!("Update failed (v{})", r.version))
+                    .unwrap_or_else(|| "Update failed".to_string()),
+                message.clone(),
+                release.as_ref().map(|_| {
+                    div()
+                        .id("update-retry-btn")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(theme::accent_primary())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater_state.update(cx, |u, cx| u.download_update(cx));
+                        }))
+                        .child("Retry")
+                        .into_any_element()
+                }),
+            ),
+            UpdateStatus::Idle | UpdateStatus::Checking | UpdateStatus::UpToDate => {
+                return None;
+            }
+        };
+
+        let mut card = div()
+            .id("update-toast")
+            .absolute()
+            .right(px(16.0))
+            .bottom(px(16.0))
+            .w(px(320.0))
+            .max_w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(theme::bg_elevated())
+            .border_1()
+            .border_color(theme::accent_primary())
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme::text_primary())
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("update-dismiss-btn")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme::border_default()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.updater_state.update(cx, |u, cx| u.dismiss(cx));
+                            }))
+                            .child(icon(IconName::Close, 12.0, theme::text_muted())),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(body),
+            );
+
+        if let Some(btn) = action_el {
+            card = card.child(div().flex().flex_row().justify_end().child(btn));
+        }
+
+        Some(card.into_any_element())
     }
 
     fn render_welcome_screen(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2036,15 +2680,13 @@ impl MainView {
                 )
         };
 
-        div()
+        let center_content = div()
+            .flex_1()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
             .items_center()
             .justify_center()
             .gap(px(24.0))
-            .p(px(24.0))
             .child(
                 div()
                     .flex()
@@ -2109,9 +2751,41 @@ impl MainView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus_sidebar_search(&FocusSidebarSearch, window, cx);
                             })),
-                    )
-                    .child(shortcut_row("welcome-send", "Send Request", "Ctrl + Enter")),
-            )
+                    ),
+            );
+
+        let footer = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child(env!("CARGO_PKG_VERSION"))
+            .child(
+                div()
+                    .id("welcome-repo-link")
+                    .cursor_pointer()
+                    .text_color(theme::text_muted())
+                    .hover(|s| s.text_color(theme::text_primary()).underline())
+                    .on_click(|_, _, cx| {
+                        cx.open_url("https://github.com/lorenzolpandolfo/rustman");
+                    })
+                    .child("Repository"),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p(px(24.0))
+            .child(center_content)
+            .child(footer)
             .into_any_element()
     }
 
@@ -2153,6 +2827,11 @@ impl MainView {
     #[cfg(test)]
     pub fn curl_modal(&self) -> Option<&Entity<CurlImportModalView>> {
         self.curl_modal.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn variables_modal(&self) -> Option<&Entity<VariablesModalView>> {
+        self.variables_modal.as_ref()
     }
 
     #[cfg(test)]
@@ -2224,14 +2903,13 @@ impl MainView {
     }
 
     #[cfg(test)]
+    pub fn has_pending_delete_collection(&self) -> bool {
+        self.pending_delete_collection.is_some()
+    }
+
+    #[cfg(test)]
     pub fn confirm_pending_delete_request(&mut self, cx: &mut Context<Self>) {
-        if let Some((col_id, req_id, _)) = self.pending_delete_request.take() {
-            self.sidebar.update(cx, |s, cx| {
-                s.delete_node_item(col_id, req_id, cx);
-            });
-            self.needs_center_focus = true;
-            cx.notify();
-        }
+        self.execute_pending_delete_modal(cx);
     }
 
     #[cfg(test)]
@@ -2247,7 +2925,15 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.needs_center_focus || window.focused(cx).is_none() {
+        if self.needs_confirm_modal_focus {
+            self.needs_confirm_modal_focus = false;
+            window.focus(&self.confirm_modal_focus, cx);
+        } else if self.needs_url_focus {
+            self.needs_url_focus = false;
+            self.request_editor.update(cx, |editor, cx| {
+                editor.focus_url_input(window, cx);
+            });
+        } else if self.needs_center_focus || window.focused(cx).is_none() {
             self.needs_center_focus = false;
             self.last_uncontained_focus = None;
             window.focus(&self.center_focus_handle, cx);
@@ -2601,6 +3287,21 @@ impl Render for MainView {
                 .overflow_hidden()
                 .child(self.render_welcome_screen(cx))
                 .into_any_element()
+        } else if self.request_editor.read(cx).layout_mode() == RequestLayoutMode::SideBySide {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded(px(12.0))
+                .bg(theme::bg_surface())
+                .border_1()
+                .border_color(theme::border_default())
+                .overflow_hidden()
+                .child(self.request_tabs.clone())
+                .child(self.request_editor.clone())
+                .into_any_element()
         } else {
             let request_island = div()
                 .flex()
@@ -2710,6 +3411,11 @@ impl Render for MainView {
             .on_action(cx.listener(Self::global_zoom_in))
             .on_action(cx.listener(Self::global_zoom_out))
             .on_action(cx.listener(Self::global_zoom_reset))
+            .on_action(cx.listener(Self::confirm_delete_modal))
+            .on_action(cx.listener(Self::toggle_variables_shortcut))
+            .on_action(cx.listener(Self::close_vars_panel_shortcut))
+            .on_action(cx.listener(Self::workspace_undo))
+            .on_action(cx.listener(Self::workspace_redo))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -2760,6 +3466,14 @@ impl Render for MainView {
 
         if let Some((col_id, req_id, req_name)) = self.pending_delete_request.clone() {
             root = root.child(self.render_delete_request_modal(col_id, req_id, req_name, cx));
+        }
+
+        if let Some((col_id, col_name)) = self.pending_delete_collection.clone() {
+            root = root.child(self.render_delete_collection_modal(col_id, col_name, cx));
+        }
+
+        if let Some(toast) = self.render_update_toast(cx) {
+            root = root.child(toast);
         }
 
         root
@@ -2884,11 +3598,32 @@ mod tests {
         }
     }
 
+    struct NoopUpdateBackend;
+
+    impl crate::services::updater::UpdateBackend for NoopUpdateBackend {
+        fn fetch_latest_release(
+            &self,
+        ) -> Result<Option<crate::services::updater::ReleaseInfo>, String> {
+            Ok(None)
+        }
+
+        fn download_asset(
+            &self,
+            _: &crate::services::updater::ReleaseAsset,
+            _: &std::path::Path,
+        ) -> Result<PathBuf, String> {
+            Err("noop".to_string())
+        }
+    }
+
     async fn open_test_window(
         cx: &mut TestAppContext,
     ) -> (gpui::WindowHandle<MainView>, FakeStorage) {
         let storage = FakeStorage::default();
         cx.set_global(StorageService::new(Arc::new(storage.clone())));
+        cx.set_global(crate::services::updater::UpdaterService::new(Arc::new(
+            NoopUpdateBackend,
+        )));
         let window = cx
             .update(|cx| {
                 cx.open_window(Default::default(), |_, cx| {
@@ -2897,7 +3632,8 @@ mod tests {
                     let vars = cx.new(|_| VariablesState::new());
                     let tabs = cx.new(|_| TabsState::new());
                     let state = cx.new(|_| RequestState::new());
-                    cx.new(|cx| MainView::new(cols, hist, vars, tabs, state, cx))
+                    let updater = cx.new(|_| UpdaterState::new());
+                    cx.new(|cx| MainView::new(cols, hist, vars, tabs, state, updater, cx))
                 })
             })
             .await
@@ -3105,8 +3841,11 @@ mod tests {
             (col_id, item)
         });
 
+        let tabs = main_view.read_with(&vcx, |view, _| view.tabs_state().clone());
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(saved.0.clone()), &saved.1, &req, cx);
+        });
         req.update(&mut vcx, |r, cx| {
-            r.load_saved_request(saved.0.clone(), &saved.1, cx);
             r.set_request_name("Get User".to_string(), cx);
             r.set_method(HttpMethod::Patch, cx);
             r.set_url("https://api.example.com/users/1".to_string(), cx);
@@ -3184,7 +3923,7 @@ mod tests {
         });
 
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id, &saved, &req, cx);
+            t.open_saved_request(Some(col_id), &saved, &req, cx);
         });
         req.update(&mut vcx, |r, cx| {
             r.set_url("{{base_url}}/me".to_string(), cx);
@@ -3286,9 +4025,9 @@ mod tests {
         });
 
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id.clone(), &r1, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &r1, &req, cx);
             t.pin_active_tab(cx);
-            t.open_saved_request(col_id.clone(), &r2, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &r2, &req, cx);
             t.pin_active_tab(cx);
         });
         main_view.update_in(&mut vcx, |view, window, cx| {
@@ -3553,12 +4292,12 @@ mod tests {
         });
 
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id.clone(), &saved, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &saved, &req, cx);
             assert!(t.tabs()[0].is_preview);
         });
 
         main_view.update(&mut vcx, |view, cx| {
-            view.copy_saved_request_as_curl(&col_id, &saved.id, cx);
+            view.copy_saved_request_as_curl(Some(&col_id), &saved.id, cx);
         });
         let copied = vcx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text()).unwrap());
         assert!(copied.contains("Authorization: Bearer my-live-jwt"));
@@ -3766,13 +4505,13 @@ mod tests {
         });
 
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id.clone(), &post_no_params, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &post_no_params, &req, cx);
         });
         vcx.run_until_parked();
         assert!(editor.read_with(&vcx, |e, _| e.is_body_tab_active()));
 
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id, &post_with_params, &req, cx);
+            t.open_saved_request(Some(col_id), &post_with_params, &req, cx);
         });
         vcx.run_until_parked();
         assert!(editor.read_with(&vcx, |e, _| e.is_params_tab_active()));
@@ -3829,9 +4568,15 @@ mod tests {
         vcx.run_until_parked();
         vcx.simulate_keystrokes("left");
         vcx.run_until_parked();
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
-        assert_eq!(req.read_with(&vcx, |r, _| r.request_name().to_string()), "Item One");
+        assert_eq!(req.read_with(&vcx, |r, _| r.request_name().to_string()), "Item Three");
+        assert_eq!(
+            sidebar.read_with(&vcx, |s, cx| s.search_input().read(cx).text().to_string()),
+            "Item"
+        );
     }
 
     #[gpui::test]
@@ -3854,7 +4599,7 @@ mod tests {
             (cid, saved)
         });
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id.clone(), &saved, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &saved, &req, cx);
         });
         vcx.run_until_parked();
         assert!(!main_view.read_with(&vcx, |v, cx| v.is_collection_vars_panel_visible(cx)));
@@ -4052,7 +4797,7 @@ mod tests {
             (cid, saved)
         });
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_id.clone(), &saved, &req, cx);
+            t.open_saved_request(Some(col_id.clone()), &saved, &req, cx);
         });
         vcx.run_until_parked();
         main_view.update_in(&mut vcx, |v, window, cx| {
@@ -4102,7 +4847,7 @@ mod tests {
             (a, b, item)
         });
         tabs.update(&mut vcx, |t, cx| {
-            t.open_saved_request(col_a.clone(), &saved, &req, cx);
+            t.open_saved_request(Some(col_a.clone()), &saved, &req, cx);
         });
         vcx.run_until_parked();
         assert_eq!(
@@ -4117,7 +4862,7 @@ mod tests {
         sidebar.update(&mut vcx, |_, cx| {
             cx.emit(SidebarEvent::MovedRequestsToCollection {
                 request_ids: moved,
-                new_collection_id: col_b.clone(),
+                new_collection_id: Some(col_b.clone()),
             });
         });
         vcx.run_until_parked();
@@ -4130,5 +4875,770 @@ mod tests {
             tabs.read_with(&vcx, |t, _| t.tabs()[0].collection_id.clone()),
             Some(col_b)
         );
+    }
+
+    #[gpui::test]
+    async fn save_is_ignored_on_collection_tab_and_modals_toggle(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+            )
+        });
+        let col_id = cols.update(&mut vcx, |c, cx| c.create_collection("Docs".to_string(), cx));
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_collection_tab(col_id.clone(), "Docs".to_string(), &req, cx);
+        });
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.open_collection_overview(col_id.clone(), cx);
+            v.save_request(&SaveRequest, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(cols.read_with(&vcx, |c, _| c.collection(&col_id).unwrap().items.is_empty()));
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.open_curl_import(&OpenCurlImport, window, cx);
+            assert!(v.curl_modal().is_some());
+            v.open_curl_import(&OpenCurlImport, window, cx);
+            assert!(v.curl_modal().is_none());
+
+            v.open_variables_modal(cx);
+            assert!(v.variables_modal.is_some());
+            v.open_variables_modal(cx);
+            assert!(v.variables_modal.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn enter_confirms_delete_request_and_collection_modals(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let cols = main_view.read_with(&vcx, |v, _| v.collections_state().clone());
+        let (col_id, req_id) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("Temp".to_string(), cx);
+            let r = c.create_request(&cid, None, "Bye".to_string(), cx).unwrap();
+            (cid, r.id)
+        });
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.pending_delete_request = Some((Some(col_id.clone()), req_id.clone(), "Bye".to_string()));
+            v.confirm_delete_modal(&ConfirmDeleteModal, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(!cols.read_with(&vcx, |c, _| c.collection(&col_id).unwrap().contains_request(&req_id)));
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.pending_delete_collection = Some((col_id.clone(), "Temp".to_string()));
+            assert!(v.has_pending_delete_collection());
+            v.confirm_delete_modal(&ConfirmDeleteModal, window, cx);
+        });
+        vcx.run_until_parked();
+        assert!(cols.read_with(&vcx, |c, _| c.collection(&col_id).is_none()));
+    }
+
+    #[gpui::test]
+    async fn collection_click_toggles_collapse_only_when_already_open(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, sidebar) = main_view.read_with(&vcx, |v, _| {
+            (v.collections_state().clone(), v.sidebar().clone())
+        });
+        let col_id = cols.update(&mut vcx, |c, cx| c.create_collection("Alpha".to_string(), cx));
+
+        sidebar.update(&mut vcx, |_, cx| {
+            cx.emit(SidebarEvent::OpenCollectionOverview(col_id.clone()));
+        });
+        vcx.run_until_parked();
+        assert!(main_view.read_with(&vcx, |v, cx| {
+            v.active_overview().is_some_and(|ov| ov.read(cx).collection_id() == col_id)
+        }));
+        assert!(!sidebar.read_with(&vcx, |s, _| s.is_collapsed(&col_id)));
+
+        sidebar.update(&mut vcx, |_, cx| {
+            cx.emit(SidebarEvent::OpenCollectionOverview(col_id.clone()));
+        });
+        vcx.run_until_parked();
+        assert!(sidebar.read_with(&vcx, |s, _| s.is_collapsed(&col_id)));
+
+        sidebar.update(&mut vcx, |_, cx| {
+            cx.emit(SidebarEvent::OpenCollectionOverview(col_id.clone()));
+        });
+        vcx.run_until_parked();
+        assert!(!sidebar.read_with(&vcx, |s, _| s.is_collapsed(&col_id)));
+    }
+
+    #[gpui::test]
+    async fn unified_import_modal_accepts_json_collection_and_curl(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, req) = main_view.read_with(&vcx, |v, _| {
+            (v.collections_state().clone(), v.request_state().clone())
+        });
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.open_curl_import(&OpenCurlImport, window, cx);
+        });
+        let modal = main_view.read_with(&vcx, |v, _| v.curl_modal().unwrap().clone());
+        modal.update(&mut vcx, |m, cx| {
+            m.set_text_for_import(
+                r#"{"info":{"name":"Unified"},"item":[{"name":"Ping","request":{"method":"GET","url":"https://example.com/ping"}}]}"#.to_string(),
+                cx,
+            );
+            m.import(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collections().len()), 1);
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collections()[0].name.clone()), "Unified");
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.open_curl_import(&OpenCurlImport, window, cx);
+        });
+        let modal = main_view.read_with(&vcx, |v, _| v.curl_modal().unwrap().clone());
+        modal.update(&mut vcx, |m, cx| {
+            m.set_text_for_import("curl -X POST https://example.com/submit".to_string(), cx);
+            m.import(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(req.read_with(&vcx, |r, _| r.method()), HttpMethod::Post);
+        assert_eq!(req.read_with(&vcx, |r, _| r.url().to_string()), "https://example.com/submit");
+    }
+
+    #[gpui::test]
+    async fn ctrl_delete_then_enter_keystroke_deletes_request(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::views::text_input::register_key_bindings(cx);
+            register_workspace_key_bindings(cx);
+        });
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+            )
+        });
+        let (col_id, saved) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("KeyDel".to_string(), cx);
+            let r = c.create_request(&cid, None, "Gone".to_string(), cx).unwrap();
+            (cid, r)
+        });
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_id.clone()), &saved, &req, cx);
+        });
+        vcx.run_until_parked();
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            window.focus(&v.center_focus_handle, cx);
+        });
+        vcx.refresh().unwrap();
+
+        vcx.simulate_keystrokes("ctrl-delete");
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert!(main_view.read_with(&vcx, |v, _| v.has_pending_delete_request()));
+
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(!main_view.read_with(&vcx, |v, _| v.has_pending_delete_request()));
+        assert!(
+            !cols.read_with(&vcx, |c, _| c
+                .collection(&col_id)
+                .unwrap()
+                .contains_request(&saved.id))
+        );
+    }
+
+    #[gpui::test]
+    async fn ctrl_v_respects_text_input_and_toggles_vars_panel_then_modal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::views::text_input::register_key_bindings(cx);
+            register_workspace_key_bindings(cx);
+        });
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req, editor) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+            )
+        });
+        let (col_id, saved) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("Vars".to_string(), cx);
+            let vid = c.add_collection_variable(&cid, cx).unwrap();
+            c.update_collection_variable_key(&cid, &vid, "HOST".to_string(), cx);
+            let r = c.create_request(&cid, None, "Get".to_string(), cx).unwrap();
+            (cid, r)
+        });
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_id), &saved, &req, cx);
+        });
+        main_view.update(&mut vcx, |v, cx| {
+            v.vars_panel_dismissed = true;
+            cx.notify();
+        });
+        vcx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("https://pasted.example".to_string()));
+        });
+
+        editor.update_in(&mut vcx, |ed, window, cx| {
+            ed.focus_url_input(window, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-v");
+        vcx.run_until_parked();
+        assert_eq!(
+            req.read_with(&vcx, |r, _| r.url().to_string()),
+            "https://pasted.example"
+        );
+        assert!(main_view.read_with(&vcx, |v, _| v.variables_modal.is_none()));
+        assert!(!main_view.read_with(&vcx, |v, cx| v.is_collection_vars_panel_visible(cx)));
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            window.focus(&v.center_focus_handle, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-v");
+        vcx.run_until_parked();
+        assert!(main_view.read_with(&vcx, |v, cx| v.is_collection_vars_panel_visible(cx)));
+        assert!(main_view.read_with(&vcx, |v, _| v.variables_modal.is_none()));
+
+        vcx.simulate_keystrokes("ctrl-v");
+        vcx.run_until_parked();
+        assert!(main_view.read_with(&vcx, |v, _| v.variables_modal.is_some()));
+    }
+
+    #[gpui::test]
+    async fn search_enter_clears_query_focuses_url_and_pin_and_folders_and_layout_work(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, sidebar, tabs, editor) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.sidebar().clone(),
+                v.tabs_state().clone(),
+                v.request_editor().clone(),
+            )
+        });
+        let (col_id, folder_id, sub_id, saved) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("Api".to_string(), cx);
+            let fid = c.create_folder(&cid, None, "Root".to_string(), cx).unwrap();
+            let sid = c.create_folder(&cid, Some(&fid), "Sub".to_string(), cx).unwrap();
+            let r = c.create_request(&cid, Some(&sid), "Needle".to_string(), cx).unwrap();
+            (cid, fid, sid, r)
+        });
+
+        sidebar.update(&mut vcx, |s, cx| {
+            assert!(s.has_folders(&col_id, cx));
+            assert!(s.has_any_expanded_folder(&col_id, cx));
+            s.set_all_folders_collapsed(&col_id, true, cx);
+            assert!(s.is_collapsed(&folder_id));
+            assert!(s.is_collapsed(&sub_id));
+            assert!(!s.has_any_expanded_folder(&col_id, cx));
+            s.set_all_folders_collapsed(&col_id, false, cx);
+            assert!(!s.is_collapsed(&folder_id));
+            assert!(!s.is_collapsed(&sub_id));
+        });
+
+        sidebar.update(&mut vcx, |s, cx| {
+            s.search_input().update(cx, |input, cx| {
+                input.set_text("Needle", cx);
+            });
+            s.open_selected_search_match(cx);
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        assert_eq!(
+            sidebar.read_with(&vcx, |s, cx| s.search_input().read(cx).text().to_string()),
+            "Needle"
+        );
+        assert!(vcx.update(|window, cx| {
+            editor.read(cx).url_input().read(cx).focus_handle(cx).is_focused(window)
+        }));
+        assert!(tabs.read_with(&vcx, |t, _| t.active_tab().unwrap().is_preview));
+
+        sidebar.update(&mut vcx, |_, cx| {
+            cx.emit(SidebarEvent::OpenSavedRequest {
+                collection_id: Some(col_id.clone()),
+                request: saved,
+                pin: true,
+                focus_url: false,
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!tabs.read_with(&vcx, |t, _| t.active_tab().unwrap().is_preview));
+
+        editor.update(&mut vcx, |ed, cx| {
+            assert_eq!(ed.layout_mode(), RequestLayoutMode::SideBySide);
+            ed.toggle_layout_mode(cx);
+            assert_eq!(ed.layout_mode(), RequestLayoutMode::Stacked);
+        });
+    }
+
+    #[gpui::test]
+    async fn ctrl_shift_v_closes_right_vars_panel(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::views::text_input::register_key_bindings(cx);
+            register_workspace_key_bindings(cx);
+        });
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+            )
+        });
+        let (col_id, saved) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("VarsPanel".to_string(), cx);
+            c.add_collection_variable(&cid, cx);
+            let r = c.create_request(&cid, None, "Ping".to_string(), cx).unwrap();
+            (cid, r)
+        });
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_id), &saved, &req, cx);
+        });
+        vcx.run_until_parked();
+        assert!(main_view.read_with(&vcx, |v, cx| v.is_collection_vars_panel_visible(cx)));
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            window.focus(&v.center_focus_handle, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-shift-v");
+        vcx.run_until_parked();
+        assert!(!main_view.read_with(&vcx, |v, cx| v.is_collection_vars_panel_visible(cx)));
+    }
+
+    #[gpui::test]
+    async fn ctrl_f_activates_local_find_in_body_and_response_without_sidebar_search(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::views::text_input::register_key_bindings(cx);
+            crate::views::response_panel::register_response_key_bindings(cx);
+            register_workspace_key_bindings(cx);
+        });
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, editor, response_panel, sidebar) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+                v.response_panel().clone(),
+                v.sidebar().clone(),
+            )
+        });
+
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_new_tab(&req, cx);
+        });
+        req.update(&mut vcx, |r, cx| {
+            r.set_method(HttpMethod::Post, cx);
+            r.set_body_kind(crate::models::http::RequestBodyKind::Raw, cx);
+            r.set_raw_content("{\"needle\": \"one\", \"other\": \"needle\"}".to_string(), cx);
+            let body = "{\"alpha\": \"foo\", \"beta\": \"foo\"}".to_string();
+            r.set_response_for_test(
+                crate::models::http::HttpResponseData {
+                    status: 200,
+                    status_text: "OK".to_string(),
+                    headers: vec![],
+                    body_bytes: body.as_bytes().to_vec(),
+                    size_bytes: body.len(),
+                    body_text: body,
+                    duration_ms: 10,
+                },
+                cx,
+            );
+        });
+        editor.update(&mut vcx, |ed, cx| ed.set_active_tab_for_test(2, cx));
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        let raw_input = editor.read_with(&vcx, |ed, cx| ed.body_editor().read(cx).raw_input().clone());
+        raw_input.update_in(&mut vcx, |input, window, cx| {
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        assert!(raw_input.read_with(&vcx, |input, _| input.is_find_bar_open()));
+        assert!(!vcx.update(|window, cx| sidebar.read(cx).is_search_focused(window, cx)));
+
+        response_panel.update_in(&mut vcx, |panel, window, cx| {
+            let focus = panel.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert!(response_panel.read_with(&vcx, |p, _| p.is_find_bar_open()));
+        assert!(!vcx.update(|window, cx| sidebar.read(cx).is_search_focused(window, cx)));
+
+        let find_input = response_panel
+            .read_with(&vcx, |p, _| p.find_input().unwrap().clone());
+        find_input.update(&mut vcx, |input, cx| {
+            input.set_text("foo", cx);
+            cx.emit(crate::views::text_input::TextInputEvent::Changed("foo".to_string()));
+        });
+        vcx.run_until_parked();
+        assert_eq!(response_panel.read_with(&vcx, |p, _| p.find_match_count()), 2);
+
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!response_panel.read_with(&vcx, |p, _| p.is_find_bar_open()));
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            window.focus(&v.center_focus_handle, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        assert!(vcx.update(|window, cx| sidebar.read(cx).is_search_focused(window, cx)));
+    }
+
+    #[gpui::test]
+    async fn beautify_sets_visual_feedback_flag_on_valid_json(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, editor) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+            )
+        });
+        tabs.update(&mut vcx, |t, cx| t.open_new_tab(&req, cx));
+        req.update(&mut vcx, |r, cx| {
+            r.set_body_kind(crate::models::http::RequestBodyKind::Raw, cx);
+            r.set_raw_content("{\"a\":1}".to_string(), cx);
+        });
+        let body_editor = editor.read_with(&vcx, |ed, _| ed.body_editor().clone());
+        body_editor.update(&mut vcx, |be, cx| {
+            assert!(!be.is_beautified_raw());
+            be.trigger_beautify_raw_for_test(cx);
+            assert!(be.is_beautified_raw());
+        });
+    }
+
+    #[gpui::test]
+    async fn headers_add_row_focuses_new_header_key_input(cx: &mut TestAppContext) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, editor) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+            )
+        });
+        tabs.update(&mut vcx, |t, cx| t.open_new_tab(&req, cx));
+        editor.update(&mut vcx, |ed, cx| ed.set_active_tab_for_test(1, cx));
+        let headers_editor = editor.read_with(&vcx, |ed, _| ed.headers_editor().clone());
+        headers_editor.update(&mut vcx, |he, cx| {
+            he.add_row_for_test(cx);
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        let new_id = req.read_with(&vcx, |r, _| r.headers().last().unwrap().id.clone());
+        let key_focus = headers_editor
+            .read_with(&vcx, |he, cx| he.row_key_focus_handle(&new_id, cx))
+            .unwrap();
+        assert!(vcx.update(|window, _| key_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn variables_modal_defaults_to_collection_and_right_panel_add_opens_modal_with_focused_new_var(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req, panel) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.collection_vars_panel().clone(),
+            )
+        });
+        let (col_id, saved) = cols.update(&mut vcx, |c, cx| {
+            let cid = c.create_collection("VarModal".to_string(), cx);
+            c.add_collection_variable(&cid, cx);
+            let r = c.create_request(&cid, None, "Req".to_string(), cx).unwrap();
+            (cid, r)
+        });
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_id.clone()), &saved, &req, cx);
+        });
+        vcx.run_until_parked();
+
+        main_view.update(&mut vcx, |v, cx| v.open_variables_modal(cx));
+        let modal = main_view.read_with(&vcx, |v, _| v.variables_modal().unwrap().clone());
+        assert!(modal.read_with(&vcx, |m, _| m.is_collection_scope()));
+        main_view.update(&mut vcx, |v, cx| v.open_variables_modal(cx));
+        assert!(main_view.read_with(&vcx, |v, _| v.variables_modal().is_none()));
+
+        panel.update(&mut vcx, |_, cx| {
+            cx.emit(CollectionVarsPanelEvent::AddVariable(col_id.clone()));
+        });
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collection_variables(&col_id).len()), 2);
+        let modal = main_view.read_with(&vcx, |v, _| v.variables_modal().unwrap().clone());
+        assert!(modal.read_with(&vcx, |m, _| m.is_collection_scope()));
+        let new_var_id = cols.read_with(&vcx, |c, _| c.collection_variables(&col_id)[1].id.clone());
+        let key_focus = modal
+            .read_with(&vcx, |m, cx| m.row_key_focus_handle(&new_var_id, cx))
+            .unwrap();
+        assert!(vcx.update(|window, _| key_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn ctrl_f_selects_existing_find_text_and_ctrl_h_focuses_replace_input(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::views::text_input::register_key_bindings(cx);
+            crate::views::response_panel::register_response_key_bindings(cx);
+            register_workspace_key_bindings(cx);
+        });
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (tabs, req, editor, response_panel) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+                v.response_panel().clone(),
+            )
+        });
+        tabs.update(&mut vcx, |t, cx| t.open_new_tab(&req, cx));
+        req.update(&mut vcx, |r, cx| {
+            r.set_body_kind(crate::models::http::RequestBodyKind::Raw, cx);
+            r.set_raw_content("{\"hello\": \"world\"}".to_string(), cx);
+            let body = "{\"hello\": \"world\"}".to_string();
+            r.set_response_for_test(
+                crate::models::http::HttpResponseData {
+                    status: 200,
+                    status_text: "OK".to_string(),
+                    headers: vec![],
+                    body_bytes: body.as_bytes().to_vec(),
+                    size_bytes: body.len(),
+                    body_text: body,
+                    duration_ms: 5,
+                },
+                cx,
+            );
+        });
+        editor.update(&mut vcx, |ed, cx| ed.set_active_tab_for_test(2, cx));
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+
+        let raw_input = editor.read_with(&vcx, |ed, cx| ed.body_editor().read(cx).raw_input().clone());
+        raw_input.update_in(&mut vcx, |input, window, cx| {
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        let body_find = raw_input.read_with(&vcx, |input, _| input.find_input().unwrap().clone());
+        body_find.update(&mut vcx, |input, cx| input.set_text("hello", cx));
+
+        raw_input.update_in(&mut vcx, |input, window, cx| {
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        assert_eq!(body_find.read_with(&vcx, |input, _| input.selected_range()), 0..5);
+
+        raw_input.update_in(&mut vcx, |input, window, cx| {
+            let focus = input.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-h");
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        assert!(raw_input.read_with(&vcx, |input, _| input.is_replace_bar_open()));
+        let replace_focus = raw_input
+            .read_with(&vcx, |input, cx| input.replace_input().unwrap().read(cx).focus_handle(cx));
+        assert!(vcx.update(|window, _| replace_focus.is_focused(window)));
+
+        response_panel.update_in(&mut vcx, |panel, window, cx| {
+            let focus = panel.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        vcx.refresh().unwrap();
+        let resp_find = response_panel.read_with(&vcx, |p, _| p.find_input().unwrap().clone());
+        resp_find.update(&mut vcx, |input, cx| input.set_text("world", cx));
+
+        response_panel.update_in(&mut vcx, |panel, window, cx| {
+            let focus = panel.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        vcx.refresh().unwrap();
+        vcx.simulate_keystrokes("ctrl-f");
+        vcx.run_until_parked();
+        assert_eq!(resp_find.read_with(&vcx, |input, _| input.selected_range()), 0..5);
+    }
+
+    #[gpui::test]
+    async fn variables_modal_selects_active_collection_from_collection_tab_and_request_tab(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+            )
+        });
+        let (col_a, col_b, req_b) = cols.update(&mut vcx, |c, cx| {
+            let a = c.create_collection("Alpha".to_string(), cx);
+            let b = c.create_collection("Beta".to_string(), cx);
+            let r = c.create_request(&b, None, "InBeta".to_string(), cx).unwrap();
+            (a, b, r)
+        });
+
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_collection_tab(col_b.clone(), "Beta".to_string(), &req, cx);
+        });
+        main_view.update(&mut vcx, |v, cx| {
+            v.open_collection_overview(col_b.clone(), cx);
+            v.open_variables_modal(cx);
+        });
+        let modal = main_view.read_with(&vcx, |v, _| v.variables_modal().unwrap().clone());
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m.selected_collection_id().map(ToOwned::to_owned)),
+            Some(col_b.clone())
+        );
+        main_view.update(&mut vcx, |v, cx| v.open_variables_modal(cx));
+
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_b.clone()), &req_b, &req, cx);
+        });
+        main_view.update(&mut vcx, |v, cx| {
+            v.active_overview = None;
+            v.open_variables_modal(cx);
+        });
+        let modal = main_view.read_with(&vcx, |v, _| v.variables_modal().unwrap().clone());
+        assert_eq!(
+            modal.read_with(&vcx, |m, _| m.selected_collection_id().map(ToOwned::to_owned)),
+            Some(col_b)
+        );
+        assert_ne!(
+            modal.read_with(&vcx, |m, _| m.selected_collection_id().map(ToOwned::to_owned)),
+            Some(col_a)
+        );
+    }
+
+    #[gpui::test]
+    async fn ctrl_n_inherits_collection_context_shows_breadcrumb_and_saves_to_root_otherwise(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, _) = open_test_window(cx).await;
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let main_view = window.root(&mut vcx).unwrap();
+        let (cols, tabs, req, editor) = main_view.read_with(&vcx, |v, _| {
+            (
+                v.collections_state().clone(),
+                v.tabs_state().clone(),
+                v.request_state().clone(),
+                v.request_editor().clone(),
+            )
+        });
+
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.new_request_tab(&NewRequestTab, window, cx);
+        });
+        assert_eq!(
+            editor.read_with(&vcx, |ed, cx| ed.breadcrumb_segments_for_test(cx)),
+            vec!["Unsaved", "Untitled Request"]
+        );
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.save_request(&SaveRequest, window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(cols.read_with(&vcx, |c, _| c.root_requests().len()), 1);
+        assert!(cols.read_with(&vcx, |c, _| c.collections().is_empty()));
+        assert_eq!(
+            editor.read_with(&vcx, |ed, cx| ed.breadcrumb_segments_for_test(cx)),
+            vec!["Untitled Request"]
+        );
+
+        let (col_a, col_b, req_b) = cols.update(&mut vcx, |c, cx| {
+            let a = c.create_collection("FirstCol".to_string(), cx);
+            let b = c.create_collection("SecondCol".to_string(), cx);
+            let r = c.create_request(&b, None, "ExistingB".to_string(), cx).unwrap();
+            (a, b, r)
+        });
+
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_collection_tab(col_b.clone(), "SecondCol".to_string(), &req, cx);
+        });
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.open_collection_overview(col_b.clone(), cx);
+            v.new_request_tab(&NewRequestTab, window, cx);
+        });
+        assert_eq!(
+            editor.read_with(&vcx, |ed, cx| ed.breadcrumb_segments_for_test(cx)),
+            vec!["SecondCol", "Untitled Request"]
+        );
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.save_request(&SaveRequest, window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_a).unwrap().items.len()), 0);
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_b).unwrap().items.len()), 2);
+
+        tabs.update(&mut vcx, |t, cx| {
+            t.open_saved_request(Some(col_b.clone()), &req_b, &req, cx);
+        });
+        main_view.update_in(&mut vcx, |v, window, cx| {
+            v.new_request_tab(&NewRequestTab, window, cx);
+            v.save_request(&SaveRequest, window, cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_a).unwrap().items.len()), 0);
+        assert_eq!(cols.read_with(&vcx, |c, _| c.collection(&col_b).unwrap().items.len()), 3);
+        assert_eq!(cols.read_with(&vcx, |c, _| c.root_requests().len()), 1);
     }
 }

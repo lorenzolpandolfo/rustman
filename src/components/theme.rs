@@ -334,6 +334,10 @@ pub fn syntax_color(kind: SyntaxTokenKind) -> Rgba {
         SyntaxTokenKind::JsonBool => rgb(0xc4b5fd),
         SyntaxTokenKind::JsonNull => rgb(0xf472b6),
         SyntaxTokenKind::Punctuation => rgb(0x64748b),
+        SyntaxTokenKind::JsKeyword => rgb(0xc084fc),
+        SyntaxTokenKind::JsComment => rgb(0x64748b),
+        SyntaxTokenKind::JsFunction => rgb(0x60a5fa),
+        SyntaxTokenKind::JsBuiltin => rgb(0x38bdf8),
     }
 }
 

@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, Render, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    AnyElement, Context, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Point, Render,
+    SharedString, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::components::icons::{IconName, icon};
@@ -36,6 +36,47 @@ enum OverviewMode {
     Split,
     Preview,
     Edit,
+}
+
+#[derive(Clone)]
+struct DraggedOverviewVar {
+    collection_id: String,
+    var_id: String,
+    label: SharedString,
+    position: Point<Pixels>,
+}
+
+impl DraggedOverviewVar {
+    fn positioned(mut self, position: Point<Pixels>) -> Self {
+        self.position = position;
+        self
+    }
+}
+
+impl Render for DraggedOverviewVar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pl(self.position.x + px(8.0))
+            .pt(self.position.y + px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::accent_primary())
+                    .shadow_md()
+                    .font_family(theme::mono_font())
+                    .text_xs()
+                    .text_color(theme::var_resolved_color())
+                    .child(self.label.clone()),
+            )
+    }
 }
 
 struct VarRowInputs {
@@ -219,6 +260,7 @@ pub struct CollectionOverviewView {
     bearer_input: Entity<TextInputView>,
     pre_script_input: Entity<TextInputView>,
     post_script_input: Entity<TextInputView>,
+    pending_focus: Option<FocusHandle>,
     var_rows: HashMap<String, VarRowInputs>,
     _subscriptions: Vec<Subscription>,
 }
@@ -265,7 +307,7 @@ impl CollectionOverviewView {
         let pre_script_input = cx.new(|cx| {
             let mut input = TextInputView::new_code(
                 "Collection pre-request JavaScript (runs before every request)",
-                CodeMode::Plain,
+                CodeMode::JavaScript,
                 cx,
             );
             if !initial_scripts.pre_request.is_empty() {
@@ -277,7 +319,7 @@ impl CollectionOverviewView {
         let post_script_input = cx.new(|cx| {
             let mut input = TextInputView::new_code(
                 "Collection post-response JavaScript (runs after every request)",
-                CodeMode::Plain,
+                CodeMode::JavaScript,
                 cx,
             );
             if !initial_scripts.post_response.is_empty() {
@@ -378,6 +420,7 @@ impl CollectionOverviewView {
             bearer_input,
             pre_script_input,
             post_script_input,
+            pending_focus: None,
             var_rows: HashMap::new(),
             _subscriptions: vec![col_obs, editor_sub, bearer_sub, pre_sub, post_sub],
         };
@@ -410,12 +453,53 @@ impl CollectionOverviewView {
         }
     }
 
+    fn focus_adjacent_var_field(
+        &mut self,
+        var_id: &str,
+        is_value: bool,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let ordered_ids: Vec<String> = self
+            .collections_state
+            .read(cx)
+            .collection_variables(&self.collection_id)
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        let Some(pos) = ordered_ids.iter().position(|id| id == var_id) else {
+            return;
+        };
+        let target = match (is_value, forward) {
+            (false, true) => self
+                .var_rows
+                .get(var_id)
+                .map(|r| r.value_input.read(cx).focus_handle(cx)),
+            (true, false) => self
+                .var_rows
+                .get(var_id)
+                .map(|r| r.key_input.read(cx).focus_handle(cx)),
+            (true, true) => ordered_ids
+                .get(pos + 1)
+                .and_then(|next_id| self.var_rows.get(next_id).map(|r| r.key_input.read(cx).focus_handle(cx))),
+            (false, false) => pos
+                .checked_sub(1)
+                .and_then(|prev_idx| ordered_ids.get(prev_idx))
+                .and_then(|prev_id| self.var_rows.get(prev_id).map(|r| r.value_input.read(cx).focus_handle(cx))),
+        };
+        if let Some(handle) = target {
+            self.pending_focus = Some(handle);
+            cx.notify();
+        }
+    }
+
     fn create_var_row_inputs(&self, var: &Variable, cx: &mut Context<Self>) -> VarRowInputs {
         let initial_key = var.key.clone();
         let initial_val = var.value.clone();
         let key_input = cx.new(|cx| {
             let mut input = TextInputView::new_compact("Variable", cx);
             input.enable_monospace(cx);
+            input.enable_tab_navigation(cx);
             if !initial_key.is_empty() {
                 input.set_text(initial_key, cx);
             }
@@ -424,6 +508,7 @@ impl CollectionOverviewView {
         let value_input = cx.new(|cx| {
             let mut input = TextInputView::new_compact("Value", cx);
             input.enable_monospace(cx);
+            input.enable_tab_navigation(cx);
             if !initial_val.is_empty() {
                 input.set_text(initial_val, cx);
             }
@@ -432,26 +517,40 @@ impl CollectionOverviewView {
 
         let col_id_k = self.collection_id.clone();
         let var_id_k = var.id.clone();
-        let key_sub = cx.subscribe(&key_input, move |this, _, event, cx| {
-            if let TextInputEvent::Changed(value) = event {
+        let key_sub = cx.subscribe(&key_input, move |this, _, event, cx| match event {
+            TextInputEvent::Changed(value) => {
                 let value = value.clone();
                 this.collections_state.update(cx, |cols, cx| {
                     cols.update_collection_variable_key(&col_id_k, &var_id_k, value, cx);
                 });
                 cx.emit(CollectionOverviewEvent::Modified(col_id_k.clone()));
             }
+            TextInputEvent::TabNext => {
+                this.focus_adjacent_var_field(&var_id_k, false, true, cx);
+            }
+            TextInputEvent::TabPrev => {
+                this.focus_adjacent_var_field(&var_id_k, false, false, cx);
+            }
+            _ => {}
         });
 
         let col_id_v = self.collection_id.clone();
         let var_id_v = var.id.clone();
-        let val_sub = cx.subscribe(&value_input, move |this, _, event, cx| {
-            if let TextInputEvent::Changed(value) = event {
+        let val_sub = cx.subscribe(&value_input, move |this, _, event, cx| match event {
+            TextInputEvent::Changed(value) => {
                 let value = value.clone();
                 this.collections_state.update(cx, |cols, cx| {
                     cols.update_collection_variable_value(&col_id_v, &var_id_v, value, cx);
                 });
                 cx.emit(CollectionOverviewEvent::Modified(col_id_v.clone()));
             }
+            TextInputEvent::TabNext => {
+                this.focus_adjacent_var_field(&var_id_v, true, true, cx);
+            }
+            TextInputEvent::TabPrev => {
+                this.focus_adjacent_var_field(&var_id_v, true, false, cx);
+            }
+            _ => {}
         });
 
         VarRowInputs {
@@ -545,6 +644,7 @@ impl CollectionOverviewView {
             .border_color(theme::border_default())
             .text_xs()
             .text_color(theme::text_muted())
+            .child(div().w(px(16.0)).flex_shrink_0())
             .child(div().w(px(20.0)).flex_shrink_0())
             .child(div().flex_1().child("Variable"))
             .child(div().flex_1().child("Value"))
@@ -602,38 +702,85 @@ impl CollectionOverviewView {
                 };
                 let col_toggle = self.collection_id.clone();
                 let col_remove = self.collection_id.clone();
+                let col_drop = self.collection_id.clone();
                 let toggle_id = var.id.clone();
                 let remove_id = var.id.clone();
+                let drop_id = var.id.clone();
                 let view_toggle = cx.entity().clone();
                 let view_remove = cx.entity().clone();
+                let label = if var.key.trim().is_empty() {
+                    "(unnamed)".to_string()
+                } else {
+                    format!("{{{{{}}}}}", var.key)
+                };
+                let drag_data = DraggedOverviewVar {
+                    collection_id: self.collection_id.clone(),
+                    var_id: var.id.clone(),
+                    label: label.into(),
+                    position: Point::default(),
+                };
+                let handle = div()
+                    .id(SharedString::from(format!("col-var-ov-drag-{}", var.id)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(16.0))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .cursor_grab()
+                    .on_drag(drag_data, |info: &DraggedOverviewVar, pos, _, cx| {
+                        cx.new(|_| info.clone().positioned(pos))
+                    })
+                    .child(icon(IconName::GripVertical, 12.0, theme::gutter_text()));
+
+                let row = KeyValueRow::new(
+                    SharedString::from(format!("col-var-row-{}", var.id)),
+                    var.enabled,
+                    inputs.key_input.clone().into_any_element(),
+                    inputs.value_input.clone().into_any_element(),
+                )
+                .leading(handle.into_any_element())
+                .on_toggle(move |_, _, cx| {
+                    let cid = col_toggle.clone();
+                    let vid = toggle_id.clone();
+                    view_toggle.update(cx, |this, cx| {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.toggle_collection_variable(&cid, &vid, cx);
+                        });
+                        cx.emit(CollectionOverviewEvent::Modified(cid));
+                    });
+                })
+                .on_remove(move |_, _, cx| {
+                    let cid = col_remove.clone();
+                    let vid = remove_id.clone();
+                    view_remove.update(cx, |this, cx| {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.remove_collection_variable(&cid, &vid, cx);
+                        });
+                        cx.emit(CollectionOverviewEvent::Modified(cid));
+                    });
+                });
 
                 scroll = scroll.child(
-                    KeyValueRow::new(
-                        SharedString::from(format!("col-var-row-{}", var.id)),
-                        var.enabled,
-                        inputs.key_input.clone().into_any_element(),
-                        inputs.value_input.clone().into_any_element(),
-                    )
-                    .on_toggle(move |_, _, cx| {
-                        let cid = col_toggle.clone();
-                        let vid = toggle_id.clone();
-                        view_toggle.update(cx, |this, cx| {
-                            this.collections_state.update(cx, |cols, cx| {
-                                cols.toggle_collection_variable(&cid, &vid, cx);
-                            });
-                            cx.emit(CollectionOverviewEvent::Modified(cid));
-                        });
-                    })
-                    .on_remove(move |_, _, cx| {
-                        let cid = col_remove.clone();
-                        let vid = remove_id.clone();
-                        view_remove.update(cx, |this, cx| {
-                            this.collections_state.update(cx, |cols, cx| {
-                                cols.remove_collection_variable(&cid, &vid, cx);
-                            });
-                            cx.emit(CollectionOverviewEvent::Modified(cid));
-                        });
-                    }),
+                    div()
+                        .rounded(px(6.0))
+                        .drag_over::<DraggedOverviewVar>(|s, _, _, _| {
+                            s.border_t_2().border_color(theme::accent_primary())
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &DraggedOverviewVar, _, cx| {
+                            if dragged.collection_id == col_drop && dragged.var_id != drop_id {
+                                this.collections_state.update(cx, |cols, cx| {
+                                    cols.reorder_collection_variable(
+                                        &col_drop,
+                                        &dragged.var_id,
+                                        &drop_id,
+                                        cx,
+                                    );
+                                });
+                                cx.emit(CollectionOverviewEvent::Modified(col_drop.clone()));
+                            }
+                        }))
+                        .child(row),
                 );
             }
             scroll.into_any_element()
@@ -651,7 +798,10 @@ impl CollectionOverviewView {
 }
 
 impl Render for CollectionOverviewView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(handle) = self.pending_focus.take() {
+            window.focus(&handle, cx);
+        }
         let Some(col) = self
             .collections_state
             .read(cx)

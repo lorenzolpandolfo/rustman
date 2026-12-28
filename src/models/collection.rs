@@ -139,6 +139,12 @@ impl Collection {
         find_folder_in(&self.items, folder_id)
     }
 
+    pub fn collect_folder_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_folder_ids_in(&self.items, &mut out);
+        out
+    }
+
     pub fn collect_runnable_requests(&self, folder_id: Option<&str>) -> Vec<RunnableRequest> {
         let mut out = Vec::new();
         let initial_auths = vec![(format!("Collection: {}", self.name), self.auth.clone())];
@@ -272,6 +278,27 @@ impl Collection {
         }
     }
 
+    pub fn reorder_node_after(&mut self, source_id: &str, target_id: &str) -> bool {
+        if source_id == target_id {
+            return false;
+        }
+        if node_contains_id_in(&self.items, source_id, target_id) {
+            return false;
+        }
+        let Some(node) = take_node_in(&mut self.items, source_id) else {
+            return false;
+        };
+        let mut pending = Some(node);
+        if insert_node_relative(&mut self.items, target_id, &mut pending, true) {
+            true
+        } else {
+            if let Some(leftover) = pending {
+                self.items.push(leftover);
+            }
+            false
+        }
+    }
+
     pub fn move_node_into_folder(&mut self, source_id: &str, folder_id: &str) -> bool {
         if source_id == folder_id {
             return false;
@@ -322,6 +349,11 @@ impl Collection {
     pub fn insert_node_before(&mut self, target_id: &str, node: CollectionNode) -> bool {
         let mut pending = Some(node);
         insert_node_relative(&mut self.items, target_id, &mut pending, false)
+    }
+
+    pub fn insert_node_after(&mut self, target_id: &str, node: CollectionNode) -> bool {
+        let mut pending = Some(node);
+        insert_node_relative(&mut self.items, target_id, &mut pending, true)
     }
 
     pub fn contains_node(&self, node_id: &str) -> bool {
@@ -503,6 +535,15 @@ fn collect_request_breadcrumb(
         }
     }
     false
+}
+
+fn collect_folder_ids_in(nodes: &[CollectionNode], out: &mut Vec<String>) {
+    for node in nodes {
+        if let CollectionNode::Folder(folder) = node {
+            out.push(folder.id.clone());
+            collect_folder_ids_in(&folder.items, out);
+        }
+    }
 }
 
 fn find_folder_in<'a>(nodes: &'a [CollectionNode], folder_id: &str) -> Option<&'a FolderItem> {
@@ -813,6 +854,11 @@ mod tests {
 
         assert!(col.move_node_to_root(&r1_id));
         assert_eq!(col.items.last().unwrap().id(), r1_id);
+
+        assert!(col.reorder_node_after(&r1_id, &f_id));
+        let f_pos = col.items.iter().position(|n| n.id() == f_id).unwrap();
+        assert_eq!(col.items[f_pos + 1].id(), r1_id);
+        assert!(!col.node_contains_request(&f_id, &r1_id));
     }
 
     #[test]

@@ -3,12 +3,14 @@ use uuid::Uuid;
 
 use crate::models::collection::{RequestDefinition, SavedRequest};
 use crate::models::history::HistoryEntry;
+use crate::models::http::HttpMethod;
 use crate::state::request::RequestState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TabKind {
     Request,
     Collection { collection_id: String },
+    History { entry_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,11 +26,11 @@ pub struct OpenTab {
 }
 
 impl OpenTab {
-    pub fn from_saved(collection_id: String, saved: &SavedRequest) -> Self {
+    pub fn from_saved(collection_id: Option<String>, saved: &SavedRequest) -> Self {
         Self {
             tab_id: Uuid::new_v4().to_string(),
             kind: TabKind::Request,
-            collection_id: Some(collection_id),
+            collection_id,
             request_id: Some(saved.id.clone()),
             name: saved.name.clone(),
             definition: saved.request.clone(),
@@ -52,11 +54,27 @@ impl OpenTab {
         }
     }
 
-    pub fn new_blank() -> Self {
+    pub fn from_history(entry_id: String, method: HttpMethod, name: String) -> Self {
+        Self {
+            tab_id: Uuid::new_v4().to_string(),
+            kind: TabKind::History { entry_id },
+            collection_id: None,
+            request_id: None,
+            name,
+            definition: RequestDefinition {
+                method,
+                ..RequestDefinition::default()
+            },
+            is_dirty: false,
+            is_preview: true,
+        }
+    }
+
+    pub fn new_blank_in_collection(collection_id: Option<String>) -> Self {
         Self {
             tab_id: Uuid::new_v4().to_string(),
             kind: TabKind::Request,
-            collection_id: None,
+            collection_id,
             request_id: None,
             name: "Untitled Request".to_string(),
             definition: RequestDefinition::default(),
@@ -141,7 +159,7 @@ impl TabsState {
 
     pub fn open_saved_request(
         &mut self,
-        collection_id: String,
+        collection_id: Option<String>,
         saved: &SavedRequest,
         request_state: &Entity<RequestState>,
         cx: &mut Context<Self>,
@@ -189,17 +207,49 @@ impl TabsState {
         cx.notify();
     }
 
+    pub fn open_history_tab(
+        &mut self,
+        entry_id: String,
+        method: HttpMethod,
+        name: String,
+        request_state: &Entity<RequestState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot_active(request_state, cx);
+        if let Some(existing) = self.tabs.iter().find(|t| {
+            matches!(&t.kind, TabKind::History { entry_id: eid } if eid == &entry_id)
+        }) {
+            self.active_tab_id = Some(existing.tab_id.clone());
+            cx.notify();
+            return;
+        }
+        let tab = OpenTab::from_history(entry_id, method, name);
+        self.active_tab_id = Some(tab.tab_id.clone());
+        self.replace_or_push_preview(tab);
+        cx.notify();
+    }
+
+    pub fn open_new_tab_in_collection(
+        &mut self,
+        collection_id: Option<String>,
+        request_state: &Entity<RequestState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot_active(request_state, cx);
+        let tab = OpenTab::new_blank_in_collection(collection_id.clone());
+        self.active_tab_id = Some(tab.tab_id.clone());
+        self.tabs.push(tab);
+        request_state.update(cx, |req, cx| req.reset_blank_in_collection(collection_id, cx));
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub fn open_new_tab(
         &mut self,
         request_state: &Entity<RequestState>,
         cx: &mut Context<Self>,
     ) {
-        self.snapshot_active(request_state, cx);
-        let tab = OpenTab::new_blank();
-        self.active_tab_id = Some(tab.tab_id.clone());
-        self.tabs.push(tab);
-        request_state.update(cx, |req, cx| req.reset_blank(cx));
-        cx.notify();
+        self.open_new_tab_in_collection(None, request_state, cx);
     }
 
     pub fn ensure_tab_for_current_request(
@@ -473,7 +523,7 @@ impl TabsState {
     pub fn sync_moved_requests(
         &mut self,
         request_ids: &[String],
-        new_collection_id: &str,
+        new_collection_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
@@ -484,7 +534,7 @@ impl TabsState {
                     .as_deref()
                     .is_some_and(|rid| request_ids.iter().any(|id| id == rid))
             {
-                tab.collection_id = Some(new_collection_id.to_string());
+                tab.collection_id = new_collection_id.map(ToOwned::to_owned);
                 changed = true;
             }
         }
@@ -510,6 +560,72 @@ impl TabsState {
             self.close_tab(&tab_id, request_state, cx);
         }
     }
+
+    pub fn close_deleted_history(
+        &mut self,
+        entry_id: &str,
+        request_state: &Entity<RequestState>,
+        cx: &mut Context<Self>,
+    ) {
+        let target_id = self
+            .tabs
+            .iter()
+            .find(|t| matches!(&t.kind, TabKind::History { entry_id: eid } if eid == entry_id))
+            .map(|t| t.tab_id.clone());
+        if let Some(tab_id) = target_id {
+            self.close_tab(&tab_id, request_state, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn close_all_history_tabs(
+        &mut self,
+        request_state: &Entity<RequestState>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_was_history = self
+            .active_tab()
+            .is_some_and(|t| matches!(t.kind, TabKind::History { .. }));
+        let before = self.tabs.len();
+        self.tabs
+            .retain(|t| !matches!(t.kind, TabKind::History { .. }));
+        if self.tabs.len() == before {
+            return;
+        }
+        if active_was_history {
+            if let Some(first) = self.tabs.first().cloned() {
+                self.active_tab_id = Some(first.tab_id.clone());
+                if first.kind == TabKind::Request {
+                    request_state.update(cx, |req, cx| req.load_tab_state(&first, cx));
+                }
+            } else {
+                self.active_tab_id = None;
+                request_state.update(cx, |req, cx| req.reset_blank(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn reconcile_request_collections(
+        &mut self,
+        lookup: impl Fn(&str) -> Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.kind == TabKind::Request
+                && let Some(rid) = tab.request_id.as_deref()
+                && let Some(new_cid) = lookup(rid)
+                && tab.collection_id != new_cid
+            {
+                tab.collection_id = new_cid;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -520,6 +636,31 @@ mod tests {
     use crate::models::http::HttpMethod;
 
     #[gpui::test]
+    fn history_tabs_open_deduplicate_and_close(cx: &mut TestAppContext) {
+        let tabs = cx.new(|_| TabsState::new());
+        let req = cx.new(|_| RequestState::new());
+
+        tabs.update(cx, |t, cx| {
+            t.open_history_tab("h1".to_string(), HttpMethod::Get, "Users".to_string(), &req, cx);
+            assert_eq!(t.tabs().len(), 1);
+            assert_eq!(t.active_tab().unwrap().kind, TabKind::History { entry_id: "h1".to_string() });
+
+            t.open_history_tab("h1".to_string(), HttpMethod::Get, "Users".to_string(), &req, cx);
+            assert_eq!(t.tabs().len(), 1);
+
+            t.pin_active_tab(cx);
+            t.open_history_tab("h2".to_string(), HttpMethod::Post, "Login".to_string(), &req, cx);
+            assert_eq!(t.tabs().len(), 2);
+
+            t.close_deleted_history("h2", &req, cx);
+            assert_eq!(t.tabs().len(), 1);
+
+            t.close_all_history_tabs(&req, cx);
+            assert!(t.tabs().is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn tabs_preserve_unsaved_drafts_and_close_all(cx: &mut TestAppContext) {
         let tabs = cx.new(|_| TabsState::new());
         let req = cx.new(|_| RequestState::new());
@@ -528,7 +669,7 @@ mod tests {
         let r2 = SavedRequest::new("Second");
 
         tabs.update(cx, |t, cx| {
-            t.open_saved_request("col".to_string(), &r1, &req, cx);
+            t.open_saved_request(Some("col".to_string()), &r1, &req, cx);
         });
         req.update(cx, |r, cx| {
             r.set_method(HttpMethod::Post, cx);
@@ -537,7 +678,7 @@ mod tests {
             t.sync_from_request_state(&req, cx);
             assert!(t.tabs()[0].is_dirty);
             assert!(!t.tabs()[0].is_preview);
-            t.open_saved_request("col".to_string(), &r2, &req, cx);
+            t.open_saved_request(Some("col".to_string()), &r2, &req, cx);
             assert_eq!(t.tabs().len(), 2);
             let first_id = t.tabs()[0].tab_id.clone();
             t.select_tab(&first_id, &req, cx);
@@ -564,11 +705,11 @@ mod tests {
         let r3 = SavedRequest::new("Three");
 
         let (id1, id2, id3) = tabs.update(cx, |t, cx| {
-            t.open_saved_request("c".to_string(), &r1, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r1, &req, cx);
             t.pin_active_tab(cx);
-            t.open_saved_request("c".to_string(), &r2, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r2, &req, cx);
             t.pin_active_tab(cx);
-            t.open_saved_request("c".to_string(), &r3, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r3, &req, cx);
             t.pin_active_tab(cx);
             (
                 t.tabs()[0].tab_id.clone(),
@@ -599,11 +740,11 @@ mod tests {
         let r3 = SavedRequest::new("Third");
 
         let (id1, id2, id3) = tabs.update(cx, |t, cx| {
-            t.open_saved_request("c".to_string(), &r1, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r1, &req, cx);
             t.pin_active_tab(cx);
-            t.open_saved_request("c".to_string(), &r2, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r2, &req, cx);
             t.pin_active_tab(cx);
-            t.open_saved_request("c".to_string(), &r3, &req, cx);
+            t.open_saved_request(Some("c".to_string()), &r3, &req, cx);
             t.pin_active_tab(cx);
             (
                 t.tabs()[0].tab_id.clone(),
@@ -634,11 +775,11 @@ mod tests {
         let r2 = SavedRequest::new("Beta");
 
         tabs.update(cx, |t, cx| {
-            t.open_saved_request("c1".to_string(), &r1, &req, cx);
+            t.open_saved_request(Some("c1".to_string()), &r1, &req, cx);
             assert_eq!(t.tabs().len(), 1);
             assert!(t.tabs()[0].is_preview);
 
-            t.open_saved_request("c1".to_string(), &r2, &req, cx);
+            t.open_saved_request(Some("c1".to_string()), &r2, &req, cx);
             assert_eq!(t.tabs().len(), 1);
             assert_eq!(t.tabs()[0].name, "Beta");
             assert!(t.tabs()[0].is_preview);
@@ -651,7 +792,7 @@ mod tests {
             t.pin_collection_tab("c1", cx);
             assert!(!t.tabs()[0].is_preview);
 
-            t.open_saved_request("c1".to_string(), &r1, &req, cx);
+            t.open_saved_request(Some("c1".to_string()), &r1, &req, cx);
             assert_eq!(t.tabs().len(), 2);
             assert!(!t.tabs()[0].is_preview);
             assert!(t.tabs()[1].is_preview);

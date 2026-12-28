@@ -138,7 +138,7 @@ impl RequestState {
     pub fn sync_moved_collection(
         &mut self,
         request_ids: &[String],
-        new_collection_id: &str,
+        new_collection_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -146,7 +146,7 @@ impl RequestState {
             .as_deref()
             .is_some_and(|rid| request_ids.iter().any(|id| id == rid))
         {
-            self.active_collection_id = Some(new_collection_id.to_string());
+            self.active_collection_id = new_collection_id.map(ToOwned::to_owned);
             cx.notify();
         }
     }
@@ -207,7 +207,7 @@ impl RequestState {
 
     pub fn load_saved_request(
         &mut self,
-        collection_id: String,
+        collection_id: Option<String>,
         saved: &SavedRequest,
         cx: &mut Context<Self>,
     ) {
@@ -215,7 +215,7 @@ impl RequestState {
         self.request_seq += 1;
         self.active_task = None;
         self.is_loading = false;
-        self.active_collection_id = Some(collection_id);
+        self.active_collection_id = collection_id;
         self.active_request_id = Some(saved.id.clone());
         self.request_name = saved.name.clone();
         self.is_dirty = false;
@@ -242,12 +242,16 @@ impl RequestState {
         cx.notify();
     }
 
-    pub fn reset_blank(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_blank_in_collection(
+        &mut self,
+        collection_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.request_seq += 1;
         self.active_task = None;
         self.is_loading = false;
-        self.active_collection_id = None;
+        self.active_collection_id = collection_id;
         self.active_request_id = None;
         self.request_name = "Untitled Request".to_string();
         self.is_dirty = false;
@@ -256,6 +260,10 @@ impl RequestState {
         self.script_report = ScriptRunReport::default();
         self.error = None;
         cx.notify();
+    }
+
+    pub fn reset_blank(&mut self, cx: &mut Context<Self>) {
+        self.reset_blank_in_collection(None, cx);
     }
 
     pub fn load_history_entry(&mut self, entry: &HistoryEntry, cx: &mut Context<Self>) {
@@ -276,12 +284,12 @@ impl RequestState {
 
     pub fn mark_saved(
         &mut self,
-        collection_id: String,
+        collection_id: Option<String>,
         request_id: String,
         name: String,
         cx: &mut Context<Self>,
     ) {
-        self.active_collection_id = Some(collection_id);
+        self.active_collection_id = collection_id;
         self.active_request_id = Some(request_id);
         self.request_name = name;
         self.is_dirty = false;
@@ -571,16 +579,18 @@ impl RequestState {
         }
     }
 
-    pub fn beautify_raw_json(&mut self, cx: &mut Context<Self>) {
+    pub fn beautify_raw_json(&mut self, cx: &mut Context<Self>) -> bool {
         match crate::services::code_editor::repair_and_beautify_json(&self.raw_content) {
             Ok(pretty) => {
                 self.raw_content = pretty;
                 self.error = None;
                 cx.notify();
+                true
             }
             Err(err) => {
                 self.error = Some(err);
                 cx.notify();
+                false
             }
         }
     }
@@ -703,21 +713,35 @@ impl RequestState {
         }
     }
 
-    pub fn beautify_graphql_variables_json(&mut self, cx: &mut Context<Self>) {
+    pub fn beautify_graphql_variables_json(&mut self, cx: &mut Context<Self>) -> bool {
         if self.graphql_variables.trim().is_empty() {
-            return;
+            return false;
         }
         match crate::services::code_editor::repair_and_beautify_json(&self.graphql_variables) {
             Ok(pretty) => {
                 self.graphql_variables = pretty;
                 self.error = None;
                 cx.notify();
+                true
             }
             Err(err) => {
                 self.error = Some(err);
                 cx.notify();
+                false
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_response_for_test(
+        &mut self,
+        response: HttpResponseData,
+        cx: &mut Context<Self>,
+    ) {
+        self.response = Some(response);
+        self.error = None;
+        self.is_loading = false;
+        cx.notify();
     }
 
     pub fn load_parsed_curl(&mut self, raw_curl: &str, cx: &mut Context<Self>) -> Result<(), String> {
@@ -1227,7 +1251,7 @@ mod tests {
         };
 
         state.update(cx, |s, cx| {
-            s.load_saved_request("col-1".to_string(), &saved, cx);
+            s.load_saved_request(Some("col-1".to_string()), &saved, cx);
             assert!(!s.is_dirty());
             assert_eq!(s.active_collection_id(), Some("col-1"));
             assert_eq!(s.active_request_id(), Some(saved.id.as_str()));

@@ -10,6 +10,7 @@ type TabSelectCallback = Rc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
 pub struct TabBar {
     tabs: Vec<SharedString>,
     active_index: usize,
+    borderless: bool,
     on_select: Option<TabSelectCallback>,
 }
 
@@ -18,8 +19,14 @@ impl TabBar {
         Self {
             tabs,
             active_index,
+            borderless: false,
             on_select: None,
         }
+    }
+
+    pub fn borderless(mut self) -> Self {
+        self.borderless = true;
+        self
     }
 
     pub fn on_select(mut self, handler: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
@@ -36,9 +43,10 @@ impl RenderOnce for TabBar {
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
-            .border_b_1()
-            .border_color(theme::border_default())
             .px(px(12.0));
+        if !self.borderless {
+            bar = bar.border_b_1().border_color(theme::border_default());
+        }
 
         for (idx, label) in self.tabs.into_iter().enumerate() {
             let is_active = idx == self.active_index;

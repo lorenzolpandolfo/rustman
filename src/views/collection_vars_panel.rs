@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, Render, SharedString, Subscription, Window, div,
-    prelude::*, px,
+    ClipboardItem, Context, Entity, EventEmitter, Pixels, Point, Render, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 
 use crate::components::icons::{IconName, icon};
@@ -14,11 +15,53 @@ use crate::views::text_input::{TextInputEvent, TextInputView};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectionVarsPanelEvent {
     Close,
+    AddVariable(String),
     RequestDeleteVariable {
         collection_id: String,
         variable_id: String,
         variable_key: String,
     },
+}
+
+#[derive(Clone)]
+struct DraggedCollectionVar {
+    collection_id: String,
+    var_id: String,
+    label: SharedString,
+    position: Point<Pixels>,
+}
+
+impl DraggedCollectionVar {
+    fn positioned(mut self, position: Point<Pixels>) -> Self {
+        self.position = position;
+        self
+    }
+}
+
+impl Render for DraggedCollectionVar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pl(self.position.x + px(8.0))
+            .pt(self.position.y + px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme::bg_elevated())
+                    .border_1()
+                    .border_color(theme::accent_primary())
+                    .shadow_md()
+                    .font_family(theme::mono_font())
+                    .text_xs()
+                    .text_color(theme::var_resolved_color())
+                    .child(self.label.clone()),
+            )
+    }
 }
 
 struct VarInputRow {
@@ -30,6 +73,8 @@ pub struct CollectionVarsPanelView {
     collections_state: Entity<CollectionsState>,
     collection_id: Option<String>,
     rows: HashMap<String, VarInputRow>,
+    copied_var_id: Option<String>,
+    copied_reset_task: Option<Task<()>>,
     _observer: Subscription,
 }
 
@@ -45,6 +90,8 @@ impl CollectionVarsPanelView {
             collections_state,
             collection_id: None,
             rows: HashMap::new(),
+            copied_var_id: None,
+            copied_reset_task: None,
             _observer: observer,
         }
     }
@@ -55,6 +102,8 @@ impl CollectionVarsPanelView {
         }
         self.collection_id = collection_id;
         self.rows.clear();
+        self.copied_var_id = None;
+        self.copied_reset_task = None;
         self.sync_rows(cx);
         cx.notify();
     }
@@ -112,6 +161,23 @@ impl CollectionVarsPanelView {
                 );
             }
         }
+    }
+
+    fn mark_copied(&mut self, var_id: String, copy_text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+        self.copied_var_id = Some(var_id);
+        self.copied_reset_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            this.update(cx, |view, cx| {
+                view.copied_var_id = None;
+                view.copied_reset_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 }
 
@@ -205,16 +271,27 @@ impl Render for CollectionVarsPanelView {
             };
             let var_id_toggle = var.id.clone();
             let col_id_del = col_id.clone();
+            let col_id_drop = col_id.clone();
             let var_id_del = var.id.clone();
+            let var_id_copy = var.id.clone();
+            let var_id_drop = var.id.clone();
             let var_key_del = var.key.clone();
+            let is_copied = self.copied_var_id.as_deref() == Some(var.id.as_str());
             let key_label = if var.key.trim().is_empty() {
                 "(unnamed)".to_string()
             } else {
                 format!("{{{{{}}}}}", var.key)
             };
             let copy_text = key_label.clone();
+            let drag_data = DraggedCollectionVar {
+                collection_id: col_id.clone(),
+                var_id: var.id.clone(),
+                label: key_label.clone().into(),
+                position: Point::default(),
+            };
 
             let mut card = div()
+                .id(SharedString::from(format!("col-var-card-{}", var.id)))
                 .w_full()
                 .flex_shrink_0()
                 .flex()
@@ -225,6 +302,21 @@ impl Render for CollectionVarsPanelView {
                 .bg(theme::bg_elevated())
                 .border_1()
                 .border_color(theme::border_default())
+                .drag_over::<DraggedCollectionVar>(|s, _, _, _| {
+                    s.border_t_2().border_color(theme::accent_primary())
+                })
+                .on_drop(cx.listener(move |this, dragged: &DraggedCollectionVar, _, cx| {
+                    if dragged.collection_id == col_id_drop && dragged.var_id != var_id_drop {
+                        this.collections_state.update(cx, |cols, cx| {
+                            cols.reorder_collection_variable(
+                                &col_id_drop,
+                                &dragged.var_id,
+                                &var_id_drop,
+                                cx,
+                            );
+                        });
+                    }
+                }))
                 .child(
                     div()
                         .flex()
@@ -237,9 +329,24 @@ impl Render for CollectionVarsPanelView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(4.0))
                                 .min_w_0()
                                 .flex_1()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("col-var-drag-{idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(14.0))
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .cursor_grab()
+                                        .on_drag(drag_data, |info: &DraggedCollectionVar, pos, _, cx| {
+                                            cx.new(|_| info.clone().positioned(pos))
+                                        })
+                                        .child(icon(IconName::GripVertical, 11.0, theme::gutter_text())),
+                                )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("col-var-toggle-{idx}")))
@@ -311,12 +418,26 @@ impl Render for CollectionVarsPanelView {
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::border_default()))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mark_copied(
+                                                var_id_copy.clone(),
                                                 copy_text.clone(),
-                                            ));
-                                        })
-                                        .child(icon(IconName::Copy, 11.0, theme::text_muted())),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(
+                                            if is_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            },
+                                            11.0,
+                                            if is_copied {
+                                                theme::accent_primary()
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -374,9 +495,7 @@ impl Render for CollectionVarsPanelView {
                     .hover(|s| s.border_color(theme::accent_primary()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(col_id) = this.collection_id.clone() {
-                            this.collections_state.update(cx, |cols, cx| {
-                                cols.add_collection_variable(&col_id, cx);
-                            });
+                            cx.emit(CollectionVarsPanelEvent::AddVariable(col_id));
                         }
                     }))
                     .child(icon(IconName::Plus, 12.0, theme::accent_primary()))

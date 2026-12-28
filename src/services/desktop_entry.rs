@@ -23,7 +23,7 @@ pub fn format_desktop_entry(exec_path: &Path) -> String {
 }
 
 pub fn install_in_dir(data_dir: &Path, exec_path: &Path) -> io::Result<()> {
-    let icon_dir = data_dir.join("icons/hicolor/scalable/apps");
+    let  icon_dir = data_dir.join("icons/hicolor/scalable/apps");
     let app_dir = data_dir.join("applications");
     fs::create_dir_all(&icon_dir)?;
     fs::create_dir_all(&app_dir)?;

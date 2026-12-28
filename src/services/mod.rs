@@ -6,5 +6,6 @@ pub mod markdown;
 pub mod scripting;
 pub mod storage;
 pub mod transfer;
+pub mod updater;
 pub mod url_params;
 pub mod variables;

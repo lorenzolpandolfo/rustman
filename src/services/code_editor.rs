@@ -9,6 +9,10 @@ pub enum SyntaxTokenKind {
     JsonBool,
     JsonNull,
     Punctuation,
+    JsKeyword,
+    JsComment,
+    JsFunction,
+    JsBuiltin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,9 +128,71 @@ pub fn find_template_var_spans(line: &str) -> Vec<TemplateVarSpan> {
     spans
 }
 
+pub fn word_range_at(text: &str, offset: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let clamped = offset.min(text.len());
+    let (char_start, ch) = if clamped < text.len()
+        && let Some(c) = text[clamped..].chars().next()
+        && c != '\n'
+    {
+        (clamped, c)
+    } else if let Some((prev_idx, prev_ch)) = text[..clamped].char_indices().next_back()
+        && prev_ch != '\n'
+    {
+        (prev_idx, prev_ch)
+    } else {
+        return clamped..clamped;
+    };
+
+    let char_end = char_start + ch.len_utf8();
+    match char_class(ch) {
+        CharClass::Word => {
+            let mut start = char_start;
+            while let Some((idx, prev)) = text[..start].char_indices().next_back() {
+                if char_class(prev) == CharClass::Word {
+                    start = idx;
+                } else {
+                    break;
+                }
+            }
+            let mut end = char_end;
+            while let Some(next) = text[end..].chars().next() {
+                if char_class(next) == CharClass::Word {
+                    end += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            start..end
+        }
+        CharClass::Whitespace => {
+            let mut start = char_start;
+            while let Some((idx, prev)) = text[..start].char_indices().next_back() {
+                if prev.is_whitespace() && prev != '\n' {
+                    start = idx;
+                } else {
+                    break;
+                }
+            }
+            let mut end = char_end;
+            while let Some(next) = text[end..].chars().next() {
+                if next.is_whitespace() && next != '\n' {
+                    end += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            start..end
+        }
+        CharClass::Punct => char_start..char_end,
+    }
+}
+
 pub fn find_template_trigger(text: &str, cursor: usize) -> Option<TemplateTrigger> {
     let clamped = cursor.min(text.len());
-    let (line_start, _) = line_bounds_at(text, clamped);
+    let (line_start, line_end) = line_bounds_at(text, clamped);
     let before = &text[line_start..clamped];
     let rel_open = before.rfind("{{")?;
     let open_start = line_start + rel_open;
@@ -137,8 +203,18 @@ pub fn find_template_trigger(text: &str, cursor: usize) -> Option<TemplateTrigge
     {
         return None;
     }
-    let replace_end = if text[clamped..].starts_with("}}") {
-        clamped + 2
+    let mut scan = clamped;
+    while scan < line_end {
+        let Some(ch) = text[scan..line_end].chars().next() else {
+            break;
+        };
+        if matches!(ch, '}' | '{' | '\n' | '/' | '?' | '&' | '=') {
+            break;
+        }
+        scan += ch.len_utf8();
+    }
+    let replace_end = if text[scan..line_end].starts_with("}}") {
+        scan + 2
     } else {
         clamped
     };
@@ -586,6 +662,573 @@ fn is_word_boundary(line: &str, idx: usize) -> bool {
     }
 }
 
+fn is_js_ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == '$'
+}
+
+fn is_js_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn scan_delimited_string_end(line: &str, open_pos: usize, quote: char) -> usize {
+    let mut escaped = false;
+    for (rel_idx, ch) in line[open_pos + quote.len_utf8()..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return open_pos + quote.len_utf8() + rel_idx + ch.len_utf8();
+        }
+    }
+    line.len()
+}
+
+fn classify_js_ident(ident: &str, rest: &str) -> SyntaxTokenKind {
+    if matches!(
+        ident,
+        "const"
+            | "let"
+            | "var"
+            | "function"
+            | "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "break"
+            | "continue"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "new"
+            | "typeof"
+            | "instanceof"
+            | "in"
+            | "of"
+            | "async"
+            | "await"
+            | "class"
+            | "extends"
+            | "import"
+            | "export"
+            | "from"
+            | "default"
+            | "this"
+    ) {
+        return SyntaxTokenKind::JsKeyword;
+    }
+    if matches!(ident, "true" | "false") {
+        return SyntaxTokenKind::JsonBool;
+    }
+    if matches!(ident, "null" | "undefined") {
+        return SyntaxTokenKind::JsonNull;
+    }
+    if matches!(
+        ident,
+        "pm" | "console"
+            | "JSON"
+            | "Object"
+            | "Array"
+            | "Math"
+            | "Date"
+            | "RegExp"
+            | "Promise"
+            | "Error"
+            | "Number"
+            | "String"
+            | "Boolean"
+    ) {
+        return SyntaxTokenKind::JsBuiltin;
+    }
+    if rest.trim_start().starts_with('(') {
+        return SyntaxTokenKind::JsFunction;
+    }
+    SyntaxTokenKind::Plain
+}
+
+pub fn tokenize_js_line(line: &str) -> Vec<SyntaxSpan> {
+    if line.is_empty() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    let mut pos = 0;
+
+    while pos < line.len() {
+        let rest = &line[pos..];
+        if rest.starts_with("//") {
+            spans.push(SyntaxSpan {
+                range: pos..line.len(),
+                kind: SyntaxTokenKind::JsComment,
+            });
+            break;
+        }
+        if rest.starts_with("/*") {
+            let end = rest[2..]
+                .find("*/")
+                .map(|rel| pos + 2 + rel + 2)
+                .unwrap_or(line.len());
+            spans.push(SyntaxSpan {
+                range: pos..end,
+                kind: SyntaxTokenKind::JsComment,
+            });
+            pos = end;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+
+        if matches!(ch, '"' | '\'' | '`') {
+            let end = scan_delimited_string_end(line, pos, ch);
+            spans.push(SyntaxSpan {
+                range: pos..end,
+                kind: SyntaxTokenKind::JsonString,
+            });
+            pos = end;
+            continue;
+        }
+
+        if ch.is_ascii_digit() {
+            let mut end = pos + 1;
+            if ch == '0'
+                && matches!(line[end..].chars().next(), Some('x' | 'X'))
+            {
+                end += 1;
+                while let Some(next) = line[end..].chars().next() {
+                    if next.is_ascii_hexdigit() {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while let Some(next) = line[end..].chars().next() {
+                    if next.is_ascii_digit() || matches!(next, '.' | 'e' | 'E' | '_') {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            spans.push(SyntaxSpan {
+                range: pos..end,
+                kind: SyntaxTokenKind::JsonNumber,
+            });
+            pos = end;
+            continue;
+        }
+
+        if is_js_ident_start(ch) {
+            let mut end = pos + ch.len_utf8();
+            while let Some(next) = line[end..].chars().next() {
+                if is_js_ident_continue(next) {
+                    end += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let kind = classify_js_ident(&line[pos..end], &line[end..]);
+            spans.push(SyntaxSpan {
+                range: pos..end,
+                kind,
+            });
+            pos = end;
+            continue;
+        }
+
+        if matches!(
+            ch,
+            '{' | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | ';'
+                | ','
+                | '.'
+                | ':'
+                | '='
+                | '!'
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '<'
+                | '>'
+                | '&'
+                | '|'
+                | '?'
+        ) {
+            let end = pos + ch.len_utf8();
+            spans.push(SyntaxSpan {
+                range: pos..end,
+                kind: SyntaxTokenKind::Punctuation,
+            });
+            pos = end;
+            continue;
+        }
+
+        let start = pos;
+        pos += ch.len_utf8();
+        while pos < line.len() {
+            let next_rest = &line[pos..];
+            if next_rest.starts_with("//") || next_rest.starts_with("/*") {
+                break;
+            }
+            let next = next_rest.chars().next().unwrap();
+            if matches!(
+                next,
+                '"' | '\''
+                    | '`'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | ';'
+                    | ','
+                    | '.'
+                    | ':'
+                    | '='
+                    | '!'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '/'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '|'
+                    | '?'
+            ) || next.is_ascii_digit()
+                || is_js_ident_start(next)
+            {
+                break;
+            }
+            pos += next.len_utf8();
+        }
+        spans.push(SyntaxSpan {
+            range: start..pos,
+            kind: SyntaxTokenKind::Plain,
+        });
+    }
+
+    spans
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsCompletion {
+    pub label: &'static str,
+    pub insert_text: &'static str,
+    pub cursor_back: usize,
+    pub detail: &'static str,
+}
+
+const JS_COMPLETIONS: &[JsCompletion] = &[
+    JsCompletion {
+        label: "pm.globals.get",
+        insert_text: "pm.globals.get('')",
+        cursor_back: 2,
+        detail: "Read global var",
+    },
+    JsCompletion {
+        label: "pm.globals.set",
+        insert_text: "pm.globals.set('', '')",
+        cursor_back: 6,
+        detail: "Write global var",
+    },
+    JsCompletion {
+        label: "pm.globals.has",
+        insert_text: "pm.globals.has('')",
+        cursor_back: 2,
+        detail: "Check global var",
+    },
+    JsCompletion {
+        label: "pm.globals.unset",
+        insert_text: "pm.globals.unset('')",
+        cursor_back: 2,
+        detail: "Delete global var",
+    },
+    JsCompletion {
+        label: "pm.collectionVariables.get",
+        insert_text: "pm.collectionVariables.get('')",
+        cursor_back: 2,
+        detail: "Read collection var",
+    },
+    JsCompletion {
+        label: "pm.collectionVariables.set",
+        insert_text: "pm.collectionVariables.set('', '')",
+        cursor_back: 6,
+        detail: "Write collection var",
+    },
+    JsCompletion {
+        label: "pm.collectionVariables.has",
+        insert_text: "pm.collectionVariables.has('')",
+        cursor_back: 2,
+        detail: "Check collection var",
+    },
+    JsCompletion {
+        label: "pm.collectionVariables.unset",
+        insert_text: "pm.collectionVariables.unset('')",
+        cursor_back: 2,
+        detail: "Delete collection var",
+    },
+    JsCompletion {
+        label: "pm.request.url",
+        insert_text: "pm.request.url",
+        cursor_back: 0,
+        detail: "Request URL",
+    },
+    JsCompletion {
+        label: "pm.request.method",
+        insert_text: "pm.request.method",
+        cursor_back: 0,
+        detail: "HTTP method",
+    },
+    JsCompletion {
+        label: "pm.request.headers.get",
+        insert_text: "pm.request.headers.get('')",
+        cursor_back: 2,
+        detail: "Get header",
+    },
+    JsCompletion {
+        label: "pm.request.headers.has",
+        insert_text: "pm.request.headers.has('')",
+        cursor_back: 2,
+        detail: "Check header",
+    },
+    JsCompletion {
+        label: "pm.request.headers.add",
+        insert_text: "pm.request.headers.add({ key: '', value: '' })",
+        cursor_back: 14,
+        detail: "Add header",
+    },
+    JsCompletion {
+        label: "pm.request.headers.upsert",
+        insert_text: "pm.request.headers.upsert({ key: '', value: '' })",
+        cursor_back: 14,
+        detail: "Set header",
+    },
+    JsCompletion {
+        label: "pm.request.headers.remove",
+        insert_text: "pm.request.headers.remove('')",
+        cursor_back: 2,
+        detail: "Remove header",
+    },
+    JsCompletion {
+        label: "pm.request.headers.all",
+        insert_text: "pm.request.headers.all()",
+        cursor_back: 0,
+        detail: "List headers",
+    },
+    JsCompletion {
+        label: "pm.response.code",
+        insert_text: "pm.response.code",
+        cursor_back: 0,
+        detail: "Status code",
+    },
+    JsCompletion {
+        label: "pm.response.status",
+        insert_text: "pm.response.status",
+        cursor_back: 0,
+        detail: "Status text",
+    },
+    JsCompletion {
+        label: "pm.response.responseTime",
+        insert_text: "pm.response.responseTime",
+        cursor_back: 0,
+        detail: "Duration (ms)",
+    },
+    JsCompletion {
+        label: "pm.response.text()",
+        insert_text: "pm.response.text()",
+        cursor_back: 0,
+        detail: "Body as text",
+    },
+    JsCompletion {
+        label: "pm.response.json()",
+        insert_text: "pm.response.json()",
+        cursor_back: 0,
+        detail: "Body as JSON",
+    },
+    JsCompletion {
+        label: "pm.response.headers.get",
+        insert_text: "pm.response.headers.get('')",
+        cursor_back: 2,
+        detail: "Get response header",
+    },
+    JsCompletion {
+        label: "pm.response.headers.has",
+        insert_text: "pm.response.headers.has('')",
+        cursor_back: 2,
+        detail: "Check response header",
+    },
+    JsCompletion {
+        label: "pm.response.to.have.status",
+        insert_text: "pm.response.to.have.status(200)",
+        cursor_back: 4,
+        detail: "Assert status",
+    },
+    JsCompletion {
+        label: "pm.test",
+        insert_text: "pm.test('', () => {\n  \n});",
+        cursor_back: 16,
+        detail: "Define test",
+    },
+    JsCompletion {
+        label: "pm.expect",
+        insert_text: "pm.expect()",
+        cursor_back: 1,
+        detail: "Assertion",
+    },
+    JsCompletion {
+        label: "console.log",
+        insert_text: "console.log()",
+        cursor_back: 1,
+        detail: "Log message",
+    },
+    JsCompletion {
+        label: "console.info",
+        insert_text: "console.info()",
+        cursor_back: 1,
+        detail: "Log info",
+    },
+    JsCompletion {
+        label: "console.warn",
+        insert_text: "console.warn()",
+        cursor_back: 1,
+        detail: "Log warning",
+    },
+    JsCompletion {
+        label: "console.error",
+        insert_text: "console.error()",
+        cursor_back: 1,
+        detail: "Log error",
+    },
+    JsCompletion {
+        label: "JSON.parse",
+        insert_text: "JSON.parse()",
+        cursor_back: 1,
+        detail: "Parse JSON",
+    },
+    JsCompletion {
+        label: "JSON.stringify",
+        insert_text: "JSON.stringify()",
+        cursor_back: 1,
+        detail: "Serialize JSON",
+    },
+    JsCompletion {
+        label: "const",
+        insert_text: "const ",
+        cursor_back: 0,
+        detail: "Constant",
+    },
+    JsCompletion {
+        label: "let",
+        insert_text: "let ",
+        cursor_back: 0,
+        detail: "Variable",
+    },
+    JsCompletion {
+        label: "function",
+        insert_text: "function () {\n  \n}",
+        cursor_back: 9,
+        detail: "Function",
+    },
+    JsCompletion {
+        label: "if",
+        insert_text: "if () {\n  \n}",
+        cursor_back: 8,
+        detail: "Conditional",
+    },
+    JsCompletion {
+        label: "try",
+        insert_text: "try {\n  \n} catch (err) {\n  \n}",
+        cursor_back: 21,
+        detail: "Try / catch",
+    },
+];
+
+fn is_cursor_in_js_string_or_comment(line_before_cursor: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = line_before_cursor.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            return true;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            quote = Some(ch);
+        }
+    }
+    quote.is_some()
+}
+
+pub fn find_js_completions(
+    text: &str,
+    cursor: usize,
+) -> Option<(Range<usize>, Vec<JsCompletion>)> {
+    let clamped = cursor.min(text.len());
+    let before = &text[..clamped];
+    let line_start = before.rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let line_before = &before[line_start..];
+    if is_cursor_in_js_string_or_comment(line_before) {
+        return None;
+    }
+    let mut start = clamped;
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$' | '.') {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let prefix = &text[start..clamped];
+    if prefix.is_empty() {
+        return None;
+    }
+    let prefix_lower = prefix.to_lowercase();
+    let mut exact_prefix = Vec::new();
+    let mut contains = Vec::new();
+    for &item in JS_COMPLETIONS {
+        let label_lower = item.label.to_lowercase();
+        if label_lower.starts_with(&prefix_lower) {
+            exact_prefix.push(item);
+        } else if label_lower.contains(&prefix_lower) {
+            contains.push(item);
+        }
+    }
+    exact_prefix.extend(contains);
+    exact_prefix.truncate(7);
+    if exact_prefix.is_empty() {
+        return None;
+    }
+    if exact_prefix.len() == 1 && exact_prefix[0].insert_text == prefix {
+        return None;
+    }
+    Some((start..clamped, exact_prefix))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepairToken {
     LBrace,
@@ -993,7 +1636,78 @@ mod tests {
         assert_eq!(t3.replace_range, 8..15);
         assert_eq!(t3.query, "API");
 
+        let t4 = find_template_trigger("{{API_URL}}/users", 6).unwrap();
+        assert_eq!(t4.replace_range, 0..11);
+        assert_eq!(t4.query, "API_");
+
         assert!(find_template_trigger("https://{{API}}/foo", 16).is_none());
         assert!(find_template_trigger("https://{{a/b", 13).is_none());
+    }
+
+    #[test]
+    fn word_range_at_stops_at_url_punctuation() {
+        let url = "https://api.example.com:8080/v1/users";
+        assert_eq!(&url[word_range_at(url, 2)], "https");
+        assert_eq!(&url[word_range_at(url, 5)], ":");
+        assert_eq!(&url[word_range_at(url, 9)], "api");
+        assert_eq!(&url[word_range_at(url, 11)], ".");
+        assert_eq!(&url[word_range_at(url, 15)], "example");
+        assert_eq!(&url[word_range_at(url, 25)], "8080");
+        assert_eq!(&url[word_range_at(url, 34)], "users");
+
+        let ident = "foo_bar baz";
+        assert_eq!(&ident[word_range_at(ident, 4)], "foo_bar");
+        assert_eq!(&ident[word_range_at(ident, 7)], " ");
+        assert_eq!(&ident[word_range_at(ident, ident.len())], "baz");
+        assert_eq!(word_range_at("", 0), 0..0);
+    }
+
+    #[test]
+    fn tokenize_js_line_classifies_tokens_and_covers_full_line() {
+        let line = r#"const x = pm.response.json(); // ok 42 true null"#;
+        let spans = tokenize_js_line(line);
+
+        let mut expected_pos = 0;
+        for span in &spans {
+            assert_eq!(span.range.start, expected_pos);
+            assert!(span.range.end > span.range.start);
+            expected_pos = span.range.end;
+        }
+        assert_eq!(expected_pos, line.len());
+
+        let token_texts: Vec<(&str, SyntaxTokenKind)> = spans
+            .iter()
+            .map(|s| (&line[s.range.clone()], s.kind))
+            .collect();
+        assert!(token_texts.contains(&("const", SyntaxTokenKind::JsKeyword)));
+        assert!(token_texts.contains(&("pm", SyntaxTokenKind::JsBuiltin)));
+        assert!(token_texts.contains(&("json", SyntaxTokenKind::JsFunction)));
+        assert!(token_texts.contains(&("// ok 42 true null", SyntaxTokenKind::JsComment)));
+
+        let lit_line = "const ok = true; const n = 0xff; const s = 'hi'; /* note */";
+        let lit_spans = tokenize_js_line(lit_line);
+        let lit_tokens: Vec<(&str, SyntaxTokenKind)> = lit_spans
+            .iter()
+            .map(|s| (&lit_line[s.range.clone()], s.kind))
+            .collect();
+        assert!(lit_tokens.contains(&("true", SyntaxTokenKind::JsonBool)));
+        assert!(lit_tokens.contains(&("0xff", SyntaxTokenKind::JsonNumber)));
+        assert!(lit_tokens.contains(&("'hi'", SyntaxTokenKind::JsonString)));
+        assert!(lit_tokens.contains(&("/* note */", SyntaxTokenKind::JsComment)));
+    }
+
+    #[test]
+    fn find_js_completions_matches_pm_and_skips_strings_and_comments() {
+        let (range, items) = find_js_completions("pm.res", 6).unwrap();
+        assert_eq!(range, 0..6);
+        assert!(items.iter().any(|c| c.label == "pm.response.json()"));
+        assert!(items.iter().any(|c| c.label == "pm.response.code"));
+
+        let (_, con_items) = find_js_completions("con", 3).unwrap();
+        assert!(con_items.iter().any(|c| c.label == "console.log"));
+
+        assert!(find_js_completions("const s = 'pm.res", 17).is_none());
+        assert!(find_js_completions("// pm.res", 9).is_none());
+        assert!(find_js_completions("pm.response.json()", 18).is_none());
     }
 }

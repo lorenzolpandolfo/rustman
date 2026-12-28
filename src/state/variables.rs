@@ -135,6 +135,22 @@ impl VariablesState {
         }
     }
 
+    pub fn reorder_global(&mut self, source_id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if source_id == target_id {
+            return;
+        }
+        let Some(from) = self.globals.iter().position(|v| v.id == source_id) else {
+            return;
+        };
+        let Some(to) = self.globals.iter().position(|v| v.id == target_id) else {
+            return;
+        };
+        let var = self.globals.remove(from);
+        self.globals.insert(to, var);
+        self.persist(cx);
+        cx.notify();
+    }
+
     pub fn apply_mutations(
         &mut self,
         sets: &[(String, String)],
@@ -234,5 +250,25 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(storage.load_globals().unwrap().is_empty());
+
+        let (id1, id2, id3) = state.update(cx, |s, cx| {
+            let a = s.add_global(cx);
+            let b = s.add_global(cx);
+            let c = s.add_global(cx);
+            (a, b, c)
+        });
+        state.update(cx, |s, cx| {
+            s.reorder_global(&id3, &id1, cx);
+            let order: Vec<&str> = s.globals().iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(order, vec![id3.as_str(), id1.as_str(), id2.as_str()]);
+        });
+        cx.run_until_parked();
+        let stored_order: Vec<String> = storage
+            .load_globals()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.id)
+            .collect();
+        assert_eq!(stored_order, vec![id3, id1, id2]);
     }
 }

@@ -35,11 +35,11 @@ impl RenderOnce for MethodBadge {
             .child(self.method.as_str());
 
         if self.compact {
-            base.px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.5))
-                .text_size(rems(0.675))
-                .min_w(px(43.0))
+            base.px(px(4.5))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .text_size(rems(0.64))
+                .min_w(px(41.0))
         } else {
             base.px(px(6.0))
                 .py(px(2.0))
