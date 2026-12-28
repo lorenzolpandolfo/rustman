@@ -13,6 +13,8 @@ jobs:
   build:
     name: Build (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     strategy:
       fail-fast: false
       matrix:
@@ -22,21 +24,32 @@ jobs:
             asset_name: rustman-linux-x86_64
             bin_name: rustman
             archive: tar.gz
+            rustflags: -C link-arg=-fuse-ld=mold
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: rustman-windows-x86_64
             bin_name: rustman.exe
             archive: zip
+            rustflags: ""
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Exclude build paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo")
+          if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
+          try { Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue } catch {}
+
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
+            mold \
             pkg-config \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
@@ -58,7 +71,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
